@@ -18,6 +18,12 @@ module "records" {
         name    = module.cloudfront.cloudfront_distribution_domain_name
         zone_id = module.cloudfront.cloudfront_distribution_hosted_zone_id
       }
+    },
+    {
+      name    = "api.tpet"
+      type    = "CAA"
+      ttl     = 300
+      records = ["0 issue \"amazon.com\""]
     }
   ]
 }
