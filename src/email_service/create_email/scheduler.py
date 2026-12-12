@@ -9,6 +9,7 @@ import time_util
 SCHEDULE_GROUP_NAME = os.getenv("SCHEDULE_GROUP_NAME")
 SCHEDULER_ROLE_ARN = os.getenv("SCHEDULER_ROLE_ARN")
 DISPATCH_SCHEDULED_RUN_LAMBDA_ARN = os.getenv("DISPATCH_SCHEDULED_RUN_LAMBDA_ARN")
+SCHEDULED_RUN_DLQ_ARN = os.getenv("SCHEDULED_RUN_DLQ_ARN")
 
 scheduler_client = boto3.client("scheduler")
 
@@ -20,6 +21,7 @@ def create_run_schedule(run_id: str, scheduled_at: str) -> str:
             SCHEDULE_GROUP_NAME,
             SCHEDULER_ROLE_ARN,
             DISPATCH_SCHEDULED_RUN_LAMBDA_ARN,
+            SCHEDULED_RUN_DLQ_ARN,
         )
     ):
         raise ValueError("Scheduled email Scheduler configuration is missing")
@@ -44,6 +46,7 @@ def create_run_schedule(run_id: str, scheduled_at: str) -> str:
             "RoleArn": SCHEDULER_ROLE_ARN,
             "Input": json.dumps({"run_id": run_id}),
             "RetryPolicy": {"MaximumRetryAttempts": 0},
+            "DeadLetterConfig": {"Arn": SCHEDULED_RUN_DLQ_ARN},
         },
     )
     return response["ScheduleArn"]

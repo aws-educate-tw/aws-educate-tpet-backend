@@ -39,6 +39,15 @@ resource "aws_iam_role_policy" "dispatch_scheduled_run_scheduler_policy" {
         Resource = [
           module.dispatch_scheduled_run_lambda.lambda_function_arn
         ]
+      },
+      {
+        Effect = "Allow"
+        Action = [
+          "sqs:SendMessage"
+        ]
+        Resource = [
+          module.scheduled_run_dlq.queue_arn
+        ]
       }
     ]
   })
