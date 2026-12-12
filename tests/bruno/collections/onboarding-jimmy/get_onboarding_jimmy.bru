@@ -1,0 +1,36 @@
+meta {
+  name: Get onboarding jimmy
+  type: http
+  seq: 1
+}
+
+get {
+  url: {{base_url}}/{{environment}}/onboarding/jimmy
+  body: none
+  auth: none
+}
+
+script:post-response {
+  test("Status code is 200", function () {
+    expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Response is JSON", function () {
+    expect(res.getHeader("content-type")).to.include("application/json");
+  });
+
+  test("Response has required fields with correct types", function () {
+    const data = res.getBody();
+    expect(data).to.have.property("name").that.is.a("string");
+    expect(data).to.have.property("nickname").that.is.a("string");
+    expect(data).to.have.property("role").that.is.a("string");
+    expect(data).to.have.property("team").that.is.a("string");
+    expect(data).to.have.property("hobbies").that.is.an("array");
+  });
+
+  test("Response values match spec", function () {
+    const data = res.getBody();
+    expect(data.name).to.equal("Jimmy Chu");
+    expect(data.team).to.equal("TPET");
+  });
+}
