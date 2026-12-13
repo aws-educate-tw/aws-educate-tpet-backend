@@ -2,6 +2,8 @@ import datetime  # Added for parsing timestamp strings
 import json
 import logging
 import os
+from collections.abc import Iterator
+from contextlib import contextmanager
 from decimal import Decimal
 
 import boto3
@@ -326,17 +328,44 @@ class RunRepository:
             logger.error("Error updating run: %s", e)
             return False
 
+    @contextmanager
+    def transaction(self) -> Iterator[str]:
+        """
+        Run several database updates as one: either all of them are saved, or
+        none.
+
+        Every SQL statement is a separate request to RDS Data API, so each
+        update that belongs to the transaction has to be given the transaction
+        ID. The updates are committed at the end of the with block, or rolled
+        back if anything in the block raises.
+
+        :return: The transaction ID to pass to the repository methods
+        """
+        transaction_id = self._begin_transaction()
+
+        try:
+            yield transaction_id
+        except Exception:
+            self._rollback_transaction(transaction_id)
+            raise
+
+        self._commit_transaction(transaction_id)
+
     # The three updates below only apply while the run is still SCHEDULED, the
     # same condition dispatch_scheduled_run uses to claim a run, so a run can't
     # be changed after it has been dispatched. _execute doesn't return how many
     # records were updated, so RETURNING tells whether the condition matched.
 
-    def update_scheduled_at(self, run_id: str, scheduled_at: str) -> bool:
+    def update_scheduled_at(
+        self, run_id: str, scheduled_at: str, transaction_id: str
+    ) -> bool:
         """
-        Save the new send time of a SCHEDULED run.
+        Save the new send time of a SCHEDULED run. Other updates of the run have
+        to wait until the transaction ends.
 
         :param run_id: The ID of the run
         :param scheduled_at: The new send time in ISO 8601 UTC
+        :param transaction_id: The ID of the transaction to run the update in
         :return: True if the run was SCHEDULED and got updated, False otherwise
         """
         try:
@@ -352,7 +381,9 @@ class RunRepository:
                 self._create_param("scheduled_status", RunStatus.SCHEDULED.value),
             ]
 
-            return bool(self._execute(sql, params, fetch=True))
+            return bool(
+                self._execute(sql, params, fetch=True, transaction_id=transaction_id)
+            )
         except Exception as e:
             logger.error("Error updating scheduled_at: %s", e)
             raise RunRepositoryError(
@@ -389,12 +420,13 @@ class RunRepository:
                 "Error claiming scheduled run", sql, params, e
             ) from e
 
-    def cancel_run(self, run_id: str) -> bool:
+    def cancel_run(self, run_id: str, transaction_id: str) -> bool:
         """
-        Move a SCHEDULED run to CANCELED. Its emails are canceled separately
-        through EmailRepository.
+        Move a SCHEDULED run to CANCELED. Its emails are canceled through
+        EmailRepository in the same transaction.
 
         :param run_id: The ID of the run
+        :param transaction_id: The ID of the transaction to run the update in
         :return: True if the run was SCHEDULED and is now CANCELED, False otherwise
         """
         try:
@@ -410,7 +442,9 @@ class RunRepository:
                 self._create_param("scheduled_status", RunStatus.SCHEDULED.value),
             ]
 
-            return bool(self._execute(sql, params, fetch=True))
+            return bool(
+                self._execute(sql, params, fetch=True, transaction_id=transaction_id)
+            )
         except Exception as e:
             logger.error("Error canceling run: %s", e)
             raise RunRepositoryError("Error canceling run", sql, params, e) from e
@@ -615,22 +649,71 @@ class RunRepository:
         else:
             return {"name": key, "value": {"stringValue": str(value)}}
 
-    def _execute(self, sql, parameters, fetch=False):
-        """Execute SQL query"""
+    def _begin_transaction(self) -> str:
+        """Start a transaction and return its ID"""
+        try:
+            response = self._rds_data.begin_transaction(
+                resourceArn=self._resource_arn,
+                secretArn=self._secret_arn,
+                database=self._database_name,
+            )
+            return response["transactionId"]
+        except Exception as e:
+            logger.error("Error beginning transaction: %s", e)
+            raise RunRepositoryError(
+                "Error beginning transaction", original_exception=e
+            ) from e
+
+    def _commit_transaction(self, transaction_id: str) -> None:
+        """Save all the updates of a transaction"""
+        try:
+            self._rds_data.commit_transaction(
+                resourceArn=self._resource_arn,
+                secretArn=self._secret_arn,
+                transactionId=transaction_id,
+            )
+        except Exception as e:
+            logger.error("Error committing transaction: %s", e)
+            raise RunRepositoryError(
+                "Error committing transaction", original_exception=e
+            ) from e
+
+    def _rollback_transaction(self, transaction_id: str) -> None:
+        """
+        Undo all the updates of a transaction.
+
+        A failure is only logged, so it doesn't hide the error that caused the
+        rollback. The updates are undone anyway: RDS Data API rolls back a
+        transaction that hasn't been used for three minutes.
+        """
+        try:
+            self._rds_data.rollback_transaction(
+                resourceArn=self._resource_arn,
+                secretArn=self._secret_arn,
+                transactionId=transaction_id,
+            )
+        except Exception as e:
+            logger.error("Error rolling back transaction: %s", e)
+
+    def _execute(self, sql, parameters, fetch=False, transaction_id=None):
+        """Execute SQL query, in a transaction if transaction_id is given"""
         try:
             if os.getenv("DEBUG_SQL", "false").lower() == "true":
                 logger.debug("Executing SQL:\n%s\nParams:\n%s", sql, parameters)
 
-            response = self._rds_data.execute_statement(
-                resourceArn=self._resource_arn,
-                secretArn=self._secret_arn,
-                database=self._database_name,
-                sql=sql,
-                parameters=parameters,
-                includeResultMetadata=(
-                    True if fetch else False
-                ),  # Added includeResultMetadata
-            )
+            query_kwargs = {
+                "resourceArn": self._resource_arn,
+                "secretArn": self._secret_arn,
+                "database": self._database_name,
+                "sql": sql,
+                "parameters": parameters,
+                "includeResultMetadata": True if fetch else False,
+            }
+
+            if transaction_id:
+                query_kwargs["transactionId"] = transaction_id
+
+            response = self._rds_data.execute_statement(**query_kwargs)
 
             if not fetch:
                 return None

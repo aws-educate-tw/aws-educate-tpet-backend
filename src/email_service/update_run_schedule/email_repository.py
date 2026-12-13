@@ -250,13 +250,14 @@ class EmailRepository:
         ]
         self._execute(sql_string, sql_parameters)
 
-    def cancel_scheduled_emails(self, run_id):
+    def cancel_scheduled_emails(self, run_id, transaction_id):
         """
         Cancel the emails of a run that are still SCHEDULED.
 
         sent_at is left empty, because these emails are never sent.
 
         :param run_id: The ID of the canceled run
+        :param transaction_id: The ID of the transaction that cancels the run
         """
         now = time_util.get_current_utc_time()
         sql_string = """
@@ -270,7 +271,7 @@ class EmailRepository:
             self._create_param("run_id", run_id),
             self._create_param("scheduled_status", EmailStatus.SCHEDULED.value),
         ]
-        self._execute(sql_string, sql_parameters)
+        self._execute(sql_string, sql_parameters, transaction_id=transaction_id)
 
     def _add_filtering_sql(
         self,
@@ -361,20 +362,25 @@ class EmailRepository:
         else:
             return {"name": key, "value": {"stringValue": str(value)}}
 
-    def _execute(self, sql, parameters, fetch=False):
-        """Execute SQL query"""
+    def _execute(self, sql, parameters, fetch=False, transaction_id=None):
+        """Execute SQL query, in a transaction if transaction_id is given"""
         try:
             if os.getenv("DEBUG_SQL", "false").lower() == "true":
                 logger.debug("Executing SQL:\n%s\nParams:\n%s", sql, parameters)
 
-            response = self._rds_data.execute_statement(
-                resourceArn=self._resource_arn,
-                secretArn=self._secret_arn,
-                database=self._database_name,
-                sql=sql,
-                parameters=parameters,
-                includeResultMetadata=True if fetch else False,
-            )
+            query_kwargs = {
+                "resourceArn": self._resource_arn,
+                "secretArn": self._secret_arn,
+                "database": self._database_name,
+                "sql": sql,
+                "parameters": parameters,
+                "includeResultMetadata": True if fetch else False,
+            }
+
+            if transaction_id:
+                query_kwargs["transactionId"] = transaction_id
+
+            response = self._rds_data.execute_statement(**query_kwargs)
 
             if not fetch:
                 return None

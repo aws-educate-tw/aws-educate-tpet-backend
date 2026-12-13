@@ -264,8 +264,13 @@ def reschedule_run(run_id: str, run: dict, scheduled_at: Any) -> None:
     """
     Move a scheduled run to a new send time.
 
-    The schedule is updated before the run, so if the Scheduler fails nothing
-    has changed and the request can simply be retried.
+    The new time is only committed after the schedule has been updated, so if
+    the Scheduler fails nothing has changed. Until then the run is locked: when
+    two requests reschedule it at the same time, the second one waits for the
+    first, so the run and its schedule end up with the same time.
+
+    If the commit itself fails, the schedule has the new time but the run still
+    has the old one. Sending the same request again fixes that.
 
     :param run_id: The ID of the run
     :param run: The run's schedule fields
@@ -280,34 +285,34 @@ def reschedule_run(run_id: str, run: dict, scheduled_at: Any) -> None:
     )
     error_collector.raise_if_has_errors()
 
-    try:
-        scheduler.reschedule(run["schedule_arn"], scheduled_at)
-    except Exception as e:
-        logger.error("Failed to update schedule %s: %s", run["schedule_arn"], e)
-        raise ApiError(
-            500, "Failed to update the schedule", SystemErrorCode.SCHEDULER_ERROR
-        ) from e
+    with run_repository.transaction() as transaction_id:
+        if not run_repository.update_scheduled_at(run_id, scheduled_at, transaction_id):
+            raise run_not_scheduled_error(run_id)
 
-    # If the run stopped being SCHEDULED meanwhile, the moved schedule does no
-    # harm, for the same reason as a schedule left behind by delete_schedule
-    if not run_repository.update_scheduled_at(run_id, scheduled_at):
-        raise run_not_scheduled_error(run_id)
+        try:
+            scheduler.reschedule(run["schedule_arn"], scheduled_at)
+        except Exception as e:
+            logger.error("Failed to update schedule %s: %s", run["schedule_arn"], e)
+            raise ApiError(
+                500, "Failed to update the schedule", SystemErrorCode.SCHEDULER_ERROR
+            ) from e
 
 
 def cancel_run(run_id: str, run: dict) -> None:
     """
     Cancel a scheduled run and its SCHEDULED emails, then delete its schedule.
 
-    The run is canceled first, so if canceling the emails fails, nothing is
-    sent: dispatch_scheduled_run skips a CANCELED run.
+    The run and its emails are canceled in one transaction, so if either update
+    fails the run is still SCHEDULED and can be canceled again.
 
     :param run_id: The ID of the run
     :param run: The run's schedule fields
     """
-    if not run_repository.cancel_run(run_id):
-        raise run_not_scheduled_error(run_id)
+    with run_repository.transaction() as transaction_id:
+        if not run_repository.cancel_run(run_id, transaction_id):
+            raise run_not_scheduled_error(run_id)
+        email_repository.cancel_scheduled_emails(run_id, transaction_id)
 
-    email_repository.cancel_scheduled_emails(run_id)
     delete_schedule(run["schedule_arn"])
 
 
