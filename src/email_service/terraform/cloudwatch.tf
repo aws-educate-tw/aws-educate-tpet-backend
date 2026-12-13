@@ -3,6 +3,8 @@ data "aws_region" "current" {}
 locals {
   email_service_dlq_message_count_gte_1_alarm_name = "[P2][${var.environment}][Email-Service] - DLQ Message Count >= 1"
   auto_resumer_log_group_name                      = "/aws/lambda/${local.auto_resume_aurora_function_name_and_ecr_repo_name}"
+  scheduled_run_dlq_message_count_gte_1_alarm_name = "[P2][${var.environment}][Email-Service] - Scheduled Run DLQ Message Count >= 1"
+  dispatch_scheduled_run_log_group_name            = "/aws/lambda/${local.dispatch_scheduled_run_function_name_and_ecr_repo_name}"
 }
 
 #########################################################
@@ -36,6 +38,41 @@ EOT
 
   dimensions = {
     QueueName = module.auto_resumer_sqs.dead_letter_queue_name
+  }
+
+  alarm_actions = [data.aws_sns_topic.alarm_alert.arn]
+  ok_actions    = [data.aws_sns_topic.alarm_alert.arn]
+
+  tags = {
+    Service     = "email-service"
+    Environment = var.environment
+    Owner       = "TPET"
+    Severity    = "P2"
+  }
+}
+
+resource "aws_cloudwatch_metric_alarm" "email_service_scheduled_run_dlq_message_count_gte_1" {
+  alarm_name = local.scheduled_run_dlq_message_count_gte_1_alarm_name
+
+  alarm_description = <<EOT
+Level: P2
+Environment: ${var.environment}
+Condition: ApproximateNumberOfMessagesVisible >= 1 and over 1 minute
+Runbook: TBD
+Observability Links: CloudWatch Alarm: https://console.aws.amazon.com/cloudwatch/home?region=${data.aws_region.current.name}#alarmsV2:alarm/${replace(urlencode(local.scheduled_run_dlq_message_count_gte_1_alarm_name), "+", "%20")} | Logs: https://console.aws.amazon.com/cloudwatch/home?region=${data.aws_region.current.name}#logsV2:log-groups/log-group/${urlencode(local.dispatch_scheduled_run_log_group_name)}
+PIC: TBD
+EOT
+
+  comparison_operator = "GreaterThanThreshold"
+  evaluation_periods  = 1
+  metric_name         = "ApproximateNumberOfMessagesVisible"
+  namespace           = "AWS/SQS"
+  period              = 60
+  statistic           = "Maximum"
+  threshold           = 0
+
+  dimensions = {
+    QueueName = module.scheduled_run_dlq.queue_name
   }
 
   alarm_actions = [data.aws_sns_topic.alarm_alert.arn]
