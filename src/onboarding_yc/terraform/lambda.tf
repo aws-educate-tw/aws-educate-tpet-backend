@@ -44,9 +44,6 @@ module "onboarding_lambda" {
     }
   }
 
-  tags = {
-    "Service" = "onboarding-yc"
-  }
 }
 
 module "onboarding_docker_image" {
