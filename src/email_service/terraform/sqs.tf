@@ -60,3 +60,12 @@ module "upsert_run_sqs" {
     maxReceiveCount = 1
   }
 }
+
+# Dead letter queue for scheduled runs
+# Receives events EventBridge Scheduler fails to deliver and events dispatch_scheduled_run still fails after its retries
+module "scheduled_run_dlq" {
+  source  = "terraform-aws-modules/sqs/aws"
+  version = "4.2.0"
+
+  name = "${var.environment}-scheduled-run-dlq"
+}
