@@ -1,29 +1,28 @@
-resource "aws_apigatewayv2_api" "onboarding" {
-  name          = "onboarding-api-yc"
-  protocol_type = "HTTP"
+module "api_gateway" {
+  source  = "terraform-aws-modules/apigateway-v2/aws"
+  version = "5.0.0"
 
-  cors_configuration {
+  name        = "${var.environment}-onboarding_yc"
+  description = "YC onboarding API in ${var.environment}"
+  stage_name  = var.environment
+
+  create_domain_name    = false
+  create_domain_records = false
+  create_certificate    = false
+
+  cors_configuration = {
     allow_headers = ["content-type", "authorization"]
     allow_methods = ["GET", "OPTIONS"]
-    allow_origins = ["*"]
+    allow_origins = ["http://localhost:3000", "https://*"]
   }
-}
 
-resource "aws_apigatewayv2_integration" "lambda" {
-  api_id                 = aws_apigatewayv2_api.onboarding.id
-  integration_type       = "AWS_PROXY"
-  integration_uri        = module.onboarding_lambda.lambda_function_arn
-  payload_format_version = "2.0"
-}
-
-resource "aws_apigatewayv2_route" "get_onboarding" {
-  api_id    = aws_apigatewayv2_api.onboarding.id
-  route_key = "GET /onboarding/{newbie_name}"
-  target    = "integrations/${aws_apigatewayv2_integration.lambda.id}"
-}
-
-resource "aws_apigatewayv2_stage" "default" {
-  api_id      = aws_apigatewayv2_api.onboarding.id
-  name        = var.environment
-  auto_deploy = true
+  routes = {
+    "GET /onboarding/{newbie_name}" = {
+      integration = {
+        uri                    = module.onboarding_lambda.lambda_function_arn
+        payload_format_version = "2.0"
+        timeout_milliseconds   = 10000
+      }
+    }
+  }
 }
