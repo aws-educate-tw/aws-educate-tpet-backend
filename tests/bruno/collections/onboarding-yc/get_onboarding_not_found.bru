@@ -1,0 +1,21 @@
+meta {
+  name: Get onboarding not found
+  type: http
+  seq: 2
+}
+
+get {
+  url: {{base_url}}/{{environment}}/onboarding/yc-not-exist
+  body: none
+  auth: none
+}
+
+script:post-response {
+  test("Status code is 404", function () {
+    expect(res.getStatus()).to.equal(404);
+  });
+
+  test("Response has error message", function () {
+    expect(res.getBody().message).to.equal("Newbie not found");
+  });
+}
