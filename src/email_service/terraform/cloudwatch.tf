@@ -51,16 +51,25 @@ EOT
   }
 }
 
+#########################################################
+#########################################################
+#########################################################
+# Scheduled Run DLQ Message Count >= 1 ##################
+#########################################################
+#########################################################
+#########################################################
 resource "aws_cloudwatch_metric_alarm" "email_service_scheduled_run_dlq_message_count_gte_1" {
+  # Title: [Severity][Service] - {condition}
   alarm_name = local.scheduled_run_dlq_message_count_gte_1_alarm_name
 
+  # Description format: Simplified to single line per field
   alarm_description = <<EOT
 Level: P2
 Environment: ${var.environment}
 Condition: ApproximateNumberOfMessagesVisible >= 1 and over 1 minute
-Runbook: TBD
-Observability Links: CloudWatch Alarm: https://console.aws.amazon.com/cloudwatch/home?region=${data.aws_region.current.name}#alarmsV2:alarm/${replace(urlencode(local.scheduled_run_dlq_message_count_gte_1_alarm_name), "+", "%20")} | Logs: https://console.aws.amazon.com/cloudwatch/home?region=${data.aws_region.current.name}#logsV2:log-groups/log-group/${urlencode(local.dispatch_scheduled_run_log_group_name)}
-PIC: TBD
+Runbook: https://app.notion.com/p/aws-educate-tw/4426bfee681780849562cc62d2b1646e
+Observability Links: CloudWatch Alarm: https://console.aws.amazon.com/cloudwatch/home?region=${data.aws_region.current.name}#alarmsV2:alarm/${replace(urlencode(local.scheduled_run_dlq_message_count_gte_1_alarm_name), "+", "%20")} | DLQ: https://console.aws.amazon.com/sqs/v3/home?region=${data.aws_region.current.name}#/queues/${urlencode(module.scheduled_run_dlq.queue_url)} | Logs: https://console.aws.amazon.com/cloudwatch/home?region=${data.aws_region.current.name}#logsV2:log-groups/log-group/${urlencode(local.dispatch_scheduled_run_log_group_name)}
+PIC: Ariel Yu
 EOT
 
   comparison_operator = "GreaterThanThreshold"

@@ -24,6 +24,7 @@ resource "aws_iam_role" "dispatch_scheduled_run_scheduler_role" {
 }
 
 # Create specific IAM policy for invoking the dispatch scheduled run lambda
+# and sending failed deliveries to the scheduled run DLQ
 resource "aws_iam_role_policy" "dispatch_scheduled_run_scheduler_policy" {
   name = "${var.environment}-${var.service_underscore}-invoke_dispatch_scheduled_run_lambda-${random_string.this.result}"
   role = aws_iam_role.dispatch_scheduled_run_scheduler_role.id
