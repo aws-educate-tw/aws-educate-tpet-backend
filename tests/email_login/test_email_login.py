@@ -1,0 +1,395 @@
+"""Offline tests of the Lambda contract. No AWS clients or real messages are used."""
+
+import importlib
+import json
+import re
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+from botocore.exceptions import ClientError
+
+ORIGIN = "https://dev.example.test"
+EMAIL = "tester@example.test"
+ATTRS = {"sub": "approved", "email": EMAIL, "email_verified": "true"}
+NOW = 12345678
+
+
+@pytest.fixture()
+def app(monkeypatch):
+    monkeypatch.syspath_prepend(
+        str(Path(__file__).resolve().parents[2] / "src/email_login")
+    )
+    shared = importlib.import_module("shared")
+    api = importlib.import_module("api")
+    trigger = importlib.import_module("trigger")
+    for key, value in {
+        "POOL_ID": "pool",
+        "CLIENT_ID": "email",
+        "LOGIN_ORIGIN": ORIGIN,
+        "SENDER": "mail@example.test",
+        "AWS_LAMBDA_FUNCTION_NAME": "test-api",
+        "EMAIL_LOGIN_ENABLED": "true",
+        "ALLOWED_SUBS": ATTRS["sub"],
+    }.items():
+        monkeypatch.setenv(key, value)
+    db, pool, worker, ses = Mock(), Mock(), Mock(), Mock()
+    clients = {"cognito-idp": pool, "lambda": worker, "ses": ses}
+    monkeypatch.setattr(shared, "client", clients.__getitem__)
+    monkeypatch.setattr(shared, "table", lambda: db)
+    monkeypatch.setattr(shared, "secret", lambda: b"local-unit-test-only")
+    monkeypatch.setattr(api, "time", SimpleNamespace(time=lambda: NOW))
+    monkeypatch.setattr(trigger, "time", api.time)
+    db.get_item.return_value = {}
+    db.update_item.return_value = {"Attributes": {"pk": shared.address_key(EMAIL)}}
+    pool.admin_get_user.return_value = {
+        "Username": "tester",
+        "Enabled": True,
+        "UserStatus": "CONFIRMED",
+        "UserAttributes": [{"Name": k, "Value": v} for k, v in ATTRS.items()],
+    }
+    return SimpleNamespace(
+        api=api,
+        trigger=trigger,
+        shared=shared,
+        db=db,
+        pool=pool,
+        ses=ses,
+        worker=worker,
+    )
+
+
+def post(app, route, data, origin=ORIGIN):
+    return app.api.lambda_handler(
+        {
+            "rawPath": "/" + route,
+            "headers": {"origin": origin},
+            "requestContext": {"http": {"method": "POST"}},
+            "body": json.dumps(data),
+        },
+        None,
+    )
+
+
+def challenge(app, source, client_id="email", **request):
+    return app.trigger.lambda_handler(
+        {
+            "userPoolId": "pool",
+            "userName": "tester",
+            "callerContext": {"clientId": client_id},
+            "triggerSource": source + "_Authentication",
+            "request": {"userAttributes": ATTRS, **request},
+        },
+        None,
+    )["response"]
+
+
+def verify(app, proof):
+    return challenge(
+        app,
+        "VerifyAuthChallengeResponse",
+        challengeAnswer=json.dumps(proof),
+        privateChallengeParameters={"type": "TPET_EMAIL"},
+    )["answerCorrect"]
+
+
+def conflict():
+    return ClientError(
+        {"Error": {"Code": "ConditionalCheckFailedException"}}, "UpdateItem"
+    )
+
+
+def issue(app):
+    result = post(app, "request", {"email": EMAIL})
+    assert result["statusCode"] == 202
+    request_id = json.loads(result["body"])["request_id"]
+    job = json.loads(app.worker.invoke.call_args.kwargs["Payload"])
+    app.api.lambda_handler(job, None)
+    values = app.db.update_item.call_args.kwargs["ExpressionAttributeValues"]
+    item = {
+        "otp_hash": values[":otp"],
+        "link_hash": values[":link"],
+        "request_hash": values[":pending"],
+        "account_name": values[":account"],
+        "subject_id": values[":sub"],
+        "masked_email": values[":mask"],
+        "expires_at": NOW + 600,
+    }
+    app.db.get_item.return_value = {"Item": item}
+    app.db.update_item.return_value = {"Attributes": item}
+    mail = app.ses.send_email.call_args.kwargs["Message"]["Body"]["Text"]["Data"]
+    otp = re.search(r"Enter ([0-9]{8}) ", mail)[1]
+    token = re.search(r"/login/confirm#token=([\w.-]+)", mail)[1]
+    return {"request_id": request_id, "code": otp}, {"token": token}
+
+
+def test_request_defers_account_checks_and_stores_no_raw_proof(app):
+    code, link = issue(app)
+    call = app.worker.invoke.call_args.kwargs
+    assert call["InvocationType"] == "Event"
+    assert set(json.loads(call["Payload"])) == {"deliver", "pending"}
+    db_args = str(app.db.update_item.call_args_list)
+    assert code["request_id"] not in db_args and link["token"] not in db_args
+    assert code["code"] != app.db.get_item.return_value["Item"]["otp_hash"]
+    app.db.update_item.side_effect = conflict()
+    app.api.lambda_handler(json.loads(call["Payload"]), None)
+    app.ses.send_email.assert_called_once()
+
+
+@pytest.mark.parametrize("seconds", [[59], [300, 240, 180, 120, 60]])
+def test_rolling_limits_keep_response_uniform(app, seconds):
+    app.db.get_item.return_value = {"Item": {"send_times": [NOW - s for s in seconds]}}
+    result = post(app, "request", {"email": EMAIL})
+    assert result["statusCode"] == 202 and set(json.loads(result["body"])) == {
+        "request_id"
+    }
+    app.worker.invoke.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"Enabled": False},
+        {"UserStatus": "FORCE_CHANGE_PASSWORD"},
+        {"UserStatus": "UNCONFIRMED"},
+        {"UserMFASettingList": ["SOFTWARE_TOKEN_MFA"]},
+    ],
+)
+def test_ineligible_at_send_and_at_verified_redemption(app, override):
+    _, link = issue(app)
+    app.pool.admin_get_user.return_value.update(override)
+    app.db.update_item.reset_mock()
+    assert not verify(app, link)
+    app.api.deliver(EMAIL, "new")
+    app.db.update_item.assert_not_called()
+    app.ses.send_email.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"email_verified": "false"},
+        {"email": "new@example.test"},
+        {"sub": "non-pilot"},
+    ],
+)
+def test_latest_identity_must_match(app, override):
+    _, link = issue(app)
+    attrs = ATTRS | override
+    app.pool.admin_get_user.return_value["UserAttributes"] = [
+        {"Name": k, "Value": v} for k, v in attrs.items()
+    ]
+    assert not verify(app, link)
+
+
+def test_confirm_page_preview_cannot_consume_link_or_start_auth(app):
+    _, link = issue(app)
+    app.db.update_item.reset_mock()
+    result = post(app, "preview", link)
+    assert json.loads(result["body"]) == {"masked_email": "t***@example.test"}
+    app.db.update_item.assert_not_called()
+    app.pool.initiate_auth.assert_not_called()
+    assert post(app, "verify", link, origin="https://invalid.test")["statusCode"] == 403
+    app.pool.initiate_auth.assert_not_called()
+    app.db.get_item.return_value["Item"]["expires_at"] = NOW
+    assert post(app, "preview", link)["statusCode"] == 400
+    assert not verify(app, link)
+
+
+@pytest.mark.parametrize("proof_index", [0, 1])
+def test_both_methods_use_same_conditional_consumption_and_reject_losing_claim(
+    app, proof_index
+):
+    proofs = issue(app)
+    assert verify(app, proofs[proof_index])
+    claim = app.db.update_item.call_args.kwargs
+    assert (
+        claim["ConditionExpression"]
+        == "request_hash = :request AND subject_id = :sub AND expires_at > :now"
+    )
+    assert all(
+        x in claim["UpdateExpression"]
+        for x in ["otp_hash", "request_hash", "link_hash"]
+    )
+    # Another verify may have seen the same unconsumed record but lost the final conditional write.
+    app.db.update_item.side_effect = conflict()
+    assert not verify(app, proofs[1 - proof_index])
+
+
+def test_incorrect_code_attempts_reserved_before_compare(app):
+    code, _ = issue(app)
+    wrong = "00000000" if code["code"] != "00000000" else "11111111"
+    assert not verify(app, dict(code, code=wrong))
+    attempt = app.db.update_item.call_args.kwargs
+    assert "#attempts < :limit" in attempt["ConditionExpression"]
+    assert "request_hash = :request" in attempt["ConditionExpression"]
+    assert attempt["ExpressionAttributeValues"][":limit"] == 5
+    app.db.update_item.side_effect = conflict()
+    assert not verify(app, code)
+
+
+def test_challenge_only_issues_after_one_verified_custom_challenge(app):
+    start = challenge(app, "DefineAuthChallenge", session=[])
+    assert start["challengeName"] == "CUSTOM_CHALLENGE" and not start["issueTokens"]
+    create = challenge(app, "CreateAuthChallenge", challengeName=start["challengeName"])
+    completed = {
+        "challengeName": start["challengeName"],
+        "challengeMetadata": create["challengeMetadata"],
+        "challengeResult": True,
+    }
+    assert challenge(app, "DefineAuthChallenge", session=[completed])["issueTokens"]
+    for session in [
+        [completed, completed],
+        [dict(completed, challengeResult=False)],
+        [dict(completed, challengeName="SRP_A")],
+    ]:
+        assert challenge(app, "DefineAuthChallenge", session=session)[
+            "failAuthentication"
+        ]
+    with pytest.raises(ValueError):
+        challenge(app, "DefineAuthChallenge", client_id="original-password-client")
+
+
+def test_feature_off_and_unlisted_identity(app, monkeypatch):
+    monkeypatch.setenv("ALLOWED_SUBS", "")
+    app.api.deliver(EMAIL, "pending")
+    app.ses.send_email.assert_not_called()
+    monkeypatch.setenv("EMAIL_LOGIN_ENABLED", "false")
+    assert post(app, "request", {"email": EMAIL})["statusCode"] == 503
+    app.worker.invoke.assert_not_called()
+    with pytest.raises(ValueError):
+        challenge(app, "DefineAuthChallenge")
+
+
+def test_verify_starts_custom_auth_only_and_never_returns_challenge_session(app):
+    otp, _ = issue(app)
+    app.pool.initiate_auth.return_value = {
+        "ChallengeName": "CUSTOM_CHALLENGE",
+        "Session": "opaque",
+    }
+    app.pool.respond_to_auth_challenge.return_value = {
+        "AuthenticationResult": {"AccessToken": "fixture", "ExpiresIn": 3600}
+    }
+    result = post(app, "verify", otp)
+    app.pool.initiate_auth.assert_called_once_with(
+        ClientId="email", AuthFlow="CUSTOM_AUTH", AuthParameters={"USERNAME": "tester"}
+    )
+    assert app.pool.respond_to_auth_challenge.call_args.kwargs["Session"] == "opaque"
+    assert json.loads(result["body"]) == {"access_token": "fixture", "expires_in": 3600}
+    assert result["headers"]["Cache-Control"] == "no-store"
+
+
+def test_resend_invalidates_previous_generation_and_ttl_does_not_define_expiration(app):
+    app.db.get_item.return_value = {
+        "Item": {"last_sent": NOW - 60, "send_times": [NOW - 3600, NOW - 60]}
+    }
+    assert post(app, "request", {"email": EMAIL})["statusCode"] == 202
+    write = app.db.update_item.call_args.kwargs
+    values = write["ExpressionAttributeValues"]
+    assert values[":times"] == [NOW - 60, NOW]
+    assert values[":expires"] == NOW + 600 < values[":ttl"]
+    assert write["ExpressionAttributeNames"]["#ttl"] == "ttl"
+    assert "last_sent = :previous" in write["ConditionExpression"]
+    assert "REMOVE request_hash, otp_hash, link_hash" in write["UpdateExpression"]
+    app.db.update_item.side_effect = conflict()
+    app.api.lambda_handler(
+        json.loads(app.worker.invoke.call_args.kwargs["Payload"]), None
+    )
+    app.ses.send_email.assert_not_called()
+
+
+def test_unknown_user_response_is_generic_and_checked_only_in_worker(app):
+    app.pool.admin_get_user.side_effect = ClientError(
+        {"Error": {"Code": "UserNotFoundException"}}, "AdminGetUser"
+    )
+    result = post(app, "request", {"email": EMAIL})
+    assert result["statusCode"] == 202 and set(json.loads(result["body"])) == {
+        "request_id"
+    }
+    app.pool.admin_get_user.assert_not_called()
+    app.api.lambda_handler(
+        json.loads(app.worker.invoke.call_args.kwargs["Payload"]), None
+    )
+    app.ses.send_email.assert_not_called()
+
+
+def test_delivery_failure_has_no_sensitive_context_in_traceback(app, caplog):
+    import traceback
+
+    app.ses.send_email.side_effect = ClientError(
+        {"Error": {"Code": "MessageRejected", "Message": EMAIL}}, "SendEmail"
+    )
+    with pytest.raises(RuntimeError, match="Email delivery failed") as exc:
+        app.api.lambda_handler({"deliver": EMAIL, "pending": "pending"}, None)
+    report = "".join(traceback.format_exception(exc.value))
+    assert EMAIL not in caplog.text + report
+    assert "MessageRejected" not in report
+
+
+@pytest.mark.parametrize("wrong_attempts", [0, 5])
+def test_otp_through_all_custom_challenges(app, monkeypatch, wrong_attempts):
+    # Use the actual mailed code, including its leading zero, as the API input.
+    monkeypatch.setattr(app.api.secrets, "randbelow", lambda _: 1234567)
+    otp, link = issue(app)
+    assert otp["code"] == "01234567"
+    item = app.db.get_item.return_value["Item"]
+    item["attempts"] = 0
+
+    def write(**kwargs):
+        values = kwargs["ExpressionAttributeValues"]
+        if values[":request"] != item.get("request_hash"):
+            raise conflict()
+        if ":limit" in values:
+            if item["attempts"] >= values[":limit"]:
+                raise conflict()
+            item["attempts"] += values[":one"]
+        else:
+            for field in kwargs["UpdateExpression"].removeprefix("REMOVE ").split(", "):
+                item.pop(field.lstrip("#"))
+        return {"Attributes": item.copy()}
+
+    def start(**kwargs):
+        assert kwargs["AuthFlow"] == "CUSTOM_AUTH"
+        result = challenge(app, "DefineAuthChallenge", session=[])
+        return {"ChallengeName": result["challengeName"], "Session": "local"}
+
+    def answer(**kwargs):
+        assert kwargs["Session"] == "local"
+        name = kwargs["ChallengeName"]
+        created = challenge(app, "CreateAuthChallenge", challengeName=name)
+        verified = challenge(
+            app,
+            "VerifyAuthChallengeResponse",
+            privateChallengeParameters=created["privateChallengeParameters"],
+            challengeAnswer=kwargs["ChallengeResponses"]["ANSWER"],
+        )
+        step = {
+            "challengeName": name,
+            "challengeMetadata": created["challengeMetadata"],
+            "challengeResult": verified["answerCorrect"],
+        }
+        decision = challenge(app, "DefineAuthChallenge", session=[step])
+        if not decision["issueTokens"]:
+            assert decision["failAuthentication"]
+            raise ClientError(
+                {"Error": {"Code": "NotAuthorizedException"}}, "RespondToAuthChallenge"
+            )
+        return {"AuthenticationResult": {"AccessToken": "fixture", "ExpiresIn": 3600}}
+
+    app.db.update_item.side_effect = write
+    app.pool.initiate_auth.side_effect = start
+    app.pool.respond_to_auth_challenge.side_effect = answer
+    for _ in range(wrong_attempts):
+        assert post(app, "verify", dict(otp, code="00000000"))["statusCode"] == 400
+    if wrong_attempts:
+        assert post(app, "verify", otp)["statusCode"] == 400
+        assert item["attempts"] == 5
+        # The OTP limit leaves the independent, high-entropy link usable.
+        result = post(app, "verify", link)
+    else:
+        result = post(app, "verify", otp)
+    assert result["statusCode"] == 200
+    assert json.loads(result["body"]) == {"access_token": "fixture", "expires_in": 3600}
+    assert post(app, "verify", otp)["statusCode"] == 400
+    assert post(app, "verify", link)["statusCode"] == 400

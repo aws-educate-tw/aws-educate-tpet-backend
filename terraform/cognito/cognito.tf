@@ -3,6 +3,14 @@ resource "aws_cognito_user_pool" "aws_educate_tpet_cognito_user_pool" {
   alias_attributes    = ["email"]
   mfa_configuration   = "OPTIONAL"
   deletion_protection = "ACTIVE"
+  dynamic "lambda_config" {
+    for_each = module.email_login
+    content {
+      define_auth_challenge          = lambda_config.value.trigger_arn
+      create_auth_challenge          = lambda_config.value.trigger_arn
+      verify_auth_challenge_response = lambda_config.value.trigger_arn
+    }
+  }
   software_token_mfa_configuration {
     enabled = true
   }

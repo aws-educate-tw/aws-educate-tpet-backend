@@ -1,0 +1,34 @@
+# TPET email sign-in pilot (SCRUM-800)
+
+This pilot uses the existing dev pool in us-east-1 and one additional client limited to CUSTOM_AUTH. The original password client, SSM paths, login handler and service-account jobs remain independent. The only new pool hooks are Define, Create and Verify Auth Challenge. They run in one Lambda and accept requests for the email client only. Keep the old login form as the default.
+
+## Run in dev
+
+Use the TPET dev AWS profile, Python with boto3 and Terraform 1.13.4. Work from the backend repository. Store the plan and the list of dedicated test subjects in a private directory outside Git. Only use immutable subjects of explicitly approved dev fixtures. Never add a service account. An empty list disables both new Lambda handlers. Before testing, check the dev pool ID, existing clients, identity policy, SES sender and any existing hooks. Stop if the pool has unrelated custom triggers.
+
+```sh
+umask 077
+cd terraform/cognito
+export AWS_REGION=us-east-1
+aws sts get-caller-identity --query Account
+python email_login/bootstrap_key.py
+python email_login/package.py
+terraform init -reconfigure -backend-config=dev.tfbackend -lockfile=readonly
+terraform validate
+terraform plan -var-file=dev.tfvars -var-file="$PILOT_FILE" -out="$PLAN"
+terraform show "$PLAN"
+```
+
+The bootstrap creates a SecureString once and never reads or overwrites its value. The Lambda runtime retrieves it through its role. The pilot file is JSON with one array named `email_login_test_subs`. Terraform marks this input sensitive, but identifiers remain in the private state. Omit the file to use the closed default. The shared sender is verified in ap-northeast-1. SES delivery runs separately from the request through an asynchronous invocation of the API Lambda. The deployment creates no SES identities and changes no DNS records.
+
+Review the saved plan before applying it with `terraform apply "$PLAN"`. Require the default tags, no deletions, no password client changes and no unexpected pool changes. Compare the live pool settings and the original client before and after deployment. When unrelated SSM tag drift is present, isolate the pilot rollout with `-target=module.email_login -target=aws_cognito_user_pool.aws_educate_tpet_cognito_user_pool` and review a full follow-up plan without applying unrelated changes. Regenerate the zip before every plan. Never reuse dev plans in other environments.
+
+The Next.js dev site reads `EMAIL_LOGIN_API_URL` from the `dev_email_login_api` output and `EMAIL_LOGIN_ORIGIN` from the exact dev site origin. The API expects JSON POST requests to `/request`, `/preview` and `/verify`. It does not set browser cookies. The same-origin Next.js action sets the session cookies after a successful verification. The opt-in page is `/login?emailLogin=1`. Preview shows a masked destination. Only explicit confirmation signs in the receiving browser. There is no polling or transfer of a session between devices.
+
+## Validate and roll back
+
+Run `python -m pytest tests/email_login` from the backend root. Follow `tests/email_login_regression/README.md` for the password baseline. Test the email link, OTP, old session, identity and normal protected APIs on a disposable fixture. Keep sensitive data out of evidence. Never use real password or bearer traffic on an application path that still logs request bodies or headers.
+
+Each request invalidates the preceding generation when a resend is accepted. One record stores the delivery window and keyed proof digests. Recheck expiration at redemption because TTL deletion can lag. Five wrong codes exhaust the OTP for that generation. Either successful proof consumes both. If delivery or the final Cognito response fails, wait for the resend interval and request another email. Monitor the dev API Lambda error alarm, SES delivery metrics and both functions' durations. The alarm has no notification target until an operator attaches the dev team's approved channel.
+
+To stop the pilot, remove the two email environment variables from the dev web deployment and set the subject list to empty in a new dev plan. Review that only the two email Lambdas change in the module. After applying, expect HTTP 503 on the email route and successful password login with the original client. Disabling email sign-in does not revoke existing sessions. Remove only disposable fixtures you created. Keep public release blocked until all SCRUM-800 acceptance checks pass, including access-token client compatibility, MFA, service-account classification and log hygiene.
