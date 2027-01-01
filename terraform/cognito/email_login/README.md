@@ -1,0 +1,42 @@
+# TPET email sign-in pilot (SCRUM-800)
+
+This pilot uses the existing dev pool in us-east-1 and one additional client limited to CUSTOM_AUTH. The original password client, SSM paths, login handler and service-account jobs remain independent. The only new pool hooks are Define, Create and Verify Auth Challenge. They run in one Lambda and accept requests for the email client only. Keep the old login form as the default.
+
+## Run in dev
+
+Use the TPET dev AWS profile, Python with boto3 and Terraform 1.13.4. Work from the backend repository. Keep saved plans outside Git in a private directory. Email sign-in is off by default. Enabling it applies to all existing eligible users. There is no individual enrollment step. Before testing, check the dev pool ID, existing clients, identity policy, SES sender and any existing hooks. Stop if the pool has unrelated custom triggers.
+
+```sh
+umask 077
+cd terraform/cognito
+export AWS_REGION=us-east-1
+aws sts get-caller-identity --query Account
+python email_login/bootstrap_key.py
+python email_login/package.py
+terraform init -reconfigure -backend-config=dev.tfbackend -lockfile=readonly
+terraform validate
+terraform plan -var-file=dev.tfvars -var=email_login_enabled=true -out="$PLAN"
+terraform show "$PLAN"
+```
+
+The bootstrap creates a SecureString once and never reads or overwrites its value. The Lambda runtime retrieves it through its role. During planning, Terraform reads account names under the dev service account prefix in Secrets Manager. It never requests secret values. Check that the registry includes every account in the automated refresh job and any manually provisioned service identities. Reapply after adding a service account, before enabling a verified mailbox on that account. A missing registry disables email sign-in. The delivery worker and the verification trigger resolve the canonical username and require an enabled, confirmed user with a matching verified email, no MFA and no service identity. The verified subject must match the subject recorded when the message was sent. The shared sender is verified in ap-northeast-1. SES delivery runs separately from the request through an asynchronous invocation of the API Lambda. The deployment creates no SES identities and changes no DNS records.
+
+Review the saved plan before applying it with `terraform apply "$PLAN"`. Require the default tags, no deletions, no password client changes and no unexpected pool changes. Compare the live pool settings and the original client before and after deployment. When unrelated SSM tag drift is present, isolate the pilot rollout with `-target=module.email_login -target=aws_cognito_user_pool.aws_educate_tpet_cognito_user_pool` and review a full follow-up plan without applying unrelated changes. Regenerate the zip before every plan. Never reuse dev plans in other environments.
+
+For local integration on the same machine, use `-var=email_login_origin=http://localhost:3000` and start the frontend on loopback with the same origin. Local links require that machine. Restore the canonical dev origin when the shared site is deployed. Never use a PR preview for live authentication.
+
+The Next.js dev site reads `EMAIL_LOGIN_API_URL` from the `dev_email_login_api` output and `EMAIL_LOGIN_ORIGIN` from the exact dev site origin. The API expects JSON POST requests to `/request`, `/preview` and `/verify`. It does not set browser cookies. The same-origin Next.js action sets the session cookies after a successful verification. The opt-in page is `/login?emailLogin=1`. Preview shows a masked destination. Only explicit confirmation signs in the receiving browser. There is no polling or transfer of a session between devices.
+
+The request accepts an optional protected TPET pathname. It stores only a recognized route, without query parameters or a fragment. The verification response supplies that destination on either device and defaults to `/emailService`. A resend during cooldown returns the remaining wait. It resumes the previous request only when the same browser still has its matching request ID and never extends expiration.
+
+Verification failures have a five-second minimum response time to cover normal Cognito processing. Check elapsed times separately under dev load, including cold starts. Slow dependencies can exceed this minimum. HTTP 400 means invalid or expired input. HTTP 503 means the feature or a dependency is unavailable.
+
+Before enabling shared dev email sign-in, review the shared authorizer's access-token type and approved app clients, and deploy the separate log cleanup. Confirm compatibility with all existing clients, including password sign-in and automated refresh jobs.
+
+## Validate and roll back
+
+Run `python -m pytest tests/email_login` from the backend root. Follow `tests/email_login_regression/README.md` for the password baseline. Test the email link, OTP, old session, identity and normal protected APIs on a disposable fixture. Keep sensitive data out of evidence. Never use real password or bearer traffic on an application path that still logs request bodies or headers.
+
+Each request invalidates the preceding generation when a resend is accepted. One record stores the delivery window and keyed proof digests. Recheck expiration at redemption because TTL deletion can lag. Five wrong codes exhaust the OTP for that generation. Either successful proof consumes both. If delivery or the final Cognito response fails, wait for the resend interval and request another email. Monitor the dev API Lambda error alarm, SES delivery metrics and both functions' durations. The alarm has no notification target until an operator attaches the dev team's approved channel.
+
+To stop email sign-in, set `email_login_enabled=false` in a new dev plan and remove the two email environment variables from the dev web deployment. Review that only the two email Lambdas change in the module. After applying, expect HTTP 503 on the email route and successful password login with the original client. Disabling email sign-in does not revoke existing sessions. Remove only disposable fixtures you created. Keep public release blocked until all SCRUM-800 acceptance checks pass, including access-token client compatibility, MFA, service-account classification and log hygiene.
