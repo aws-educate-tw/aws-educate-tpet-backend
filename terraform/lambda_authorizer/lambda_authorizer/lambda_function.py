@@ -41,14 +41,8 @@ def get_jwks():
                 JWKS = response.json()
                 logger.info("JWKS successfully retrieved")
                 return JWKS
-            except requests.RequestException as e:
-                logger.error(
-                    "Error fetching JWKS (attempt %d/%d): %s",
-                    i + 1,
-                    retries,
-                    e,
-                    exc_info=True,
-                )
+            except requests.RequestException:
+                logger.error("Error fetching JWKS (attempt %d/%d)", i + 1, retries)
                 if i < retries - 1:  # If not the last attempt, wait before retrying
                     time.sleep(1)
         logger.error("Failed to retrieve JWKS after multiple attempts")
@@ -104,11 +98,11 @@ def verify_jwt(token):
         )
         logger.info("JWT successfully verified")
         return decoded_token
-    except JWTError as e:
-        logger.error("JWT verification error: %s", e)
+    except JWTError:
+        logger.error("JWT verification error")
         return False
-    except Exception as e:
-        logger.error("Unexpected error during JWT verification: %s", e)
+    except Exception:
+        logger.error("Unexpected error during JWT verification")
         return False
 
 
@@ -130,8 +124,6 @@ def lambda_handler(event, context):
 
     headers = event.get("headers", {})
     authorization_header = headers.get("authorization", "")
-
-    logger.info("Received Authorization header: %s", authorization_header)
 
     if not authorization_header.startswith("Bearer "):
         logger.info("Authorization header missing or does not start with 'Bearer '")
