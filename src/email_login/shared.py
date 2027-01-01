@@ -58,12 +58,9 @@ def digest(kind, value):
 
 
 def enabled():
-    return os.getenv("EMAIL_LOGIN_ENABLED") == "true"
-
-
-def allowed(sub):
-    # Positive selection of approved dev users by immutable Cognito identity.
-    return bool(sub) and sub in os.getenv("ALLOWED_SUBS", "").split(",")
+    return os.getenv("EMAIL_LOGIN_ENABLED") == "true" and bool(
+        os.getenv("SERVICE_ACCOUNTS", "").strip()
+    )
 
 
 def address_key(email):
@@ -75,17 +72,24 @@ def eligible_user(username, pk):
         UserPoolId=os.environ["POOL_ID"], Username=username
     )
     attrs = {a["Name"]: a["Value"] for a in user["UserAttributes"]}
+    # Resolve aliases before comparing the canonical Cognito username.
+    account = user.get("Username")
     if (
-        user.get("Enabled") is True
+        enabled()
+        and account
+        and account.casefold()
+        not in os.environ["SERVICE_ACCOUNTS"].casefold().split(",")
+        and user.get("Enabled") is True
         and user.get("UserStatus") == "CONFIRMED"
         and attrs.get("email_verified") == "true"
-        and allowed(attrs.get("sub"))
+        and attrs.get("sub")
+        and attrs.get("email")
         and not user.get("UserMFASettingList")
         and not user.get("PreferredMfaSetting")
         and not user.get("MFAOptions")
         and address_key(attrs["email"]) == pk
     ):
-        return user["Username"], attrs
+        return account, attrs
 
 
 def parse_proof(body):

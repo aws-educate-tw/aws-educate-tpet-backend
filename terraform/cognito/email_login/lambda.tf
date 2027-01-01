@@ -26,6 +26,12 @@ resource "aws_lambda_function" "login" {
   }
   tags       = local.tags
   depends_on = [aws_cloudwatch_log_group.login, aws_iam_role_policy.login]
+  lifecycle {
+    precondition {
+      condition     = !var.enabled || alltrue([for account in ["surveycake", "postman"] : contains(local.service_accounts, account)])
+      error_message = "The dev service registry must include both automated token refresh accounts."
+    }
+  }
 }
 
 resource "aws_lambda_function_event_invoke_config" "delivery" {

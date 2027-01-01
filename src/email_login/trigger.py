@@ -18,7 +18,7 @@ def verify(request, username):
     ):
         return False
     attrs = request["userAttributes"]
-    if not shared.allowed(attrs.get("sub")) or attrs.get("email_verified") != "true":
+    if not attrs.get("sub") or attrs.get("email_verified") != "true":
         return False
     proof = json.loads(request["challengeAnswer"])
     pk = shared.parse_proof(proof)

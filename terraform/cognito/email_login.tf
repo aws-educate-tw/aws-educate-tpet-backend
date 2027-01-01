@@ -1,12 +1,7 @@
-# Only dev has a pilot. An empty list keeps both the API and the trigger closed.
-variable "email_login_test_subs" {
-  type      = set(string)
-  sensitive = true
-  default   = []
-  validation {
-    condition     = alltrue([for sub in var.email_login_test_subs : can(regex("^[0-9a-f-]{36}$", sub))])
-    error_message = "Use immutable dev test subject identifiers."
-  }
+# This switch controls the dev email API and custom challenges together.
+variable "email_login_enabled" {
+  type    = bool
+  default = false
 }
 
 variable "email_login_origin" {
@@ -26,11 +21,11 @@ data "aws_ssm_parameter" "existing_dev_pool" {
 }
 
 module "email_login" {
-  count    = var.environment == "dev" ? 1 : 0
-  source   = "./email_login"
-  pool_id  = nonsensitive(data.aws_ssm_parameter.existing_dev_pool[0].value)
-  origin   = var.email_login_origin
-  subjects = var.email_login_test_subs
+  count   = var.environment == "dev" ? 1 : 0
+  source  = "./email_login"
+  pool_id = nonsensitive(data.aws_ssm_parameter.existing_dev_pool[0].value)
+  origin  = var.email_login_origin
+  enabled = var.email_login_enabled
 }
 
 output "dev_email_login_api" {

@@ -12,7 +12,7 @@ from botocore.exceptions import ClientError
 
 ORIGIN = "https://dev.example.test"
 EMAIL = "tester@example.test"
-ATTRS = {"sub": "approved", "email": EMAIL, "email_verified": "true"}
+ATTRS = {"sub": "existing-user", "email": EMAIL, "email_verified": "true"}
 NOW = 12345678
 
 
@@ -31,7 +31,7 @@ def app(monkeypatch):
         "SENDER": "mail@example.test",
         "AWS_LAMBDA_FUNCTION_NAME": "test-api",
         "EMAIL_LOGIN_ENABLED": "true",
-        "ALLOWED_SUBS": ATTRS["sub"],
+        "SERVICE_ACCOUNTS": "surveycake,postman,other-service",
     }.items():
         monkeypatch.setenv(key, value)
     db, pool, worker, ses = Mock(), Mock(), Mock(), Mock()
@@ -154,6 +154,12 @@ def test_rolling_limits_keep_response_uniform(app, seconds):
         {"UserStatus": "FORCE_CHANGE_PASSWORD"},
         {"UserStatus": "UNCONFIRMED"},
         {"UserMFASettingList": ["SOFTWARE_TOKEN_MFA"]},
+        {"PreferredMfaSetting": "SOFTWARE_TOKEN_MFA"},
+        {"MFAOptions": [{"DeliveryMedium": "SMS"}]},
+        {"Username": "SurveyCake"},
+        {"Username": "postman"},
+        {"Username": "other-service"},
+        {"Username": ""},
     ],
 )
 def test_ineligible_at_send_and_at_verified_redemption(app, override):
@@ -171,7 +177,7 @@ def test_ineligible_at_send_and_at_verified_redemption(app, override):
     [
         {"email_verified": "false"},
         {"email": "new@example.test"},
-        {"sub": "non-pilot"},
+        {"sub": "replaced-identity"},
     ],
 )
 def test_latest_identity_must_match(app, override):
@@ -181,6 +187,26 @@ def test_latest_identity_must_match(app, override):
         {"Name": k, "Value": v} for k, v in attrs.items()
     ]
     assert not verify(app, link)
+
+
+@pytest.mark.parametrize("attribute", ["sub", "email", "email_verified"])
+def test_incomplete_identity_never_gets_mail(app, attribute):
+    user = app.pool.admin_get_user.return_value
+    user["UserAttributes"] = [
+        entry for entry in user["UserAttributes"] if entry["Name"] != attribute
+    ]
+    app.api.deliver(EMAIL, "new")
+    app.ses.send_email.assert_not_called()
+
+
+def test_verified_user_needs_no_individual_enrollment(app):
+    user = app.pool.admin_get_user.return_value
+    user["Username"] = "another-user"
+    user["UserAttributes"][0]["Value"] = "another-subject"
+    app.api.deliver(EMAIL, "new")
+    app.ses.send_email.assert_called_once()
+    values = app.db.update_item.call_args.kwargs["ExpressionAttributeValues"]
+    assert values[":sub"] == "another-subject"
 
 
 def test_confirm_page_preview_cannot_consume_link_or_start_auth(app):
@@ -251,11 +277,9 @@ def test_challenge_only_issues_after_one_verified_custom_challenge(app):
         challenge(app, "DefineAuthChallenge", client_id="original-password-client")
 
 
-def test_feature_off_and_unlisted_identity(app, monkeypatch):
-    monkeypatch.setenv("ALLOWED_SUBS", "")
-    app.api.deliver(EMAIL, "pending")
-    app.ses.send_email.assert_not_called()
-    monkeypatch.setenv("EMAIL_LOGIN_ENABLED", "false")
+@pytest.mark.parametrize("setting", ["EMAIL_LOGIN_ENABLED", "SERVICE_ACCOUNTS"])
+def test_feature_off_or_missing_service_registry(app, monkeypatch, setting):
+    monkeypatch.delenv(setting)
     assert post(app, "request", {"email": EMAIL})["statusCode"] == 503
     app.worker.invoke.assert_not_called()
     with pytest.raises(ValueError):

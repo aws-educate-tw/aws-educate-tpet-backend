@@ -116,9 +116,7 @@ def deliver(email, pending):
 def redeem(body, preview):
     pk = shared.parse_proof(body)
     item = shared.lookup(pk)
-    if item.get("expires_at", 0) <= int(time.time()) or not shared.allowed(
-        item.get("subject_id")
-    ):
+    if item.get("expires_at", 0) <= int(time.time()) or not item.get("subject_id"):
         raise ValueError
     if preview:
         if not hmac.compare_digest(
