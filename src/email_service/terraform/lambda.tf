@@ -25,15 +25,15 @@ locals {
   update_run_schedule_function_name_and_ecr_repo_name    = "${var.environment}-${var.service_underscore}-update_run_schedule-${random_string.this.result}"
   dispatch_scheduled_run_function_name_and_ecr_repo_name = "${var.environment}-${var.service_underscore}-dispatch_scheduled_run-${random_string.this.result}"
 
-  bucket_name                                        = "${var.environment}-${var.bucket_name}"
-  private_bucket_name                                = "${var.environment}-${var.private_bucket_name}"
+  bucket_name         = "${var.environment}-${var.bucket_name}"
+  private_bucket_name = "${var.environment}-${var.private_bucket_name}"
 
-  path_include                                       = ["**"]
-  path_exclude                                       = ["**/__pycache__/**"]
-  files_include                                      = setunion([for f in local.path_include : fileset(local.source_path, f)]...)
-  files_exclude                                      = setunion([for f in local.path_exclude : fileset(local.source_path, f)]...)
-  files                                              = sort(setsubtract(local.files_include, local.files_exclude))
-  dir_sha                                            = sha1(join("", [for f in local.files : filesha1("${local.source_path}/${f}")]))
+  path_include  = ["**"]
+  path_exclude  = ["**/__pycache__/**"]
+  files_include = setunion([for f in local.path_include : fileset(local.source_path, f)]...)
+  files_exclude = setunion([for f in local.path_exclude : fileset(local.source_path, f)]...)
+  files         = sort(setsubtract(local.files_include, local.files_exclude))
+  dir_sha       = sha1(join("", [for f in local.files : filesha1("${local.source_path}/${f}")]))
 }
 
 provider "docker" {
@@ -180,6 +180,7 @@ module "validate_input_lambda" {
 
 
   environment_variables = {
+    "OPEN_TRACKING_ENABLED"              = tostring(var.enable_open_tracking)
     "ENVIRONMENT"                        = var.environment
     "SERVICE"                            = var.service_underscore
     "BUCKET_NAME"                        = local.bucket_name
@@ -834,6 +835,8 @@ module "send_email_lambda" {
 
 
   environment_variables = {
+    "SES_TRACKING_CONFIGURATION_SET"     = var.enable_open_tracking && local.tracking_configured ? aws_sesv2_configuration_set_event_destination.tracking[0].configuration_set_name : ""
+    "OPEN_TRACKING_RETENTION_DAYS"       = tostring(var.open_tracking_retention_days)
     "ENVIRONMENT"                        = var.environment,
     "SERVICE"                            = var.service_underscore,
     "DOMAIN_NAME"                        = var.domain_name,
@@ -890,10 +893,10 @@ module "send_email_lambda" {
         "ses:SendEmail",
         "ses:SendRawEmail"
       ],
-      resources = [
+      resources = concat([
         "arn:aws:ses:ap-northeast-1:${data.aws_caller_identity.this.account_id}:identity/awseducate.cloudambassador@gmail.com",
         "arn:aws:ses:ap-northeast-1:${data.aws_caller_identity.this.account_id}:identity/aws-educate.tw"
-      ]
+      ], var.enable_open_tracking ? aws_sesv2_configuration_set.tracking[*].arn : [])
     },
     sqs_receive_message = {
       effect = "Allow",
@@ -1833,4 +1836,56 @@ module "dispatch_scheduled_run_docker_image" {
     dir_sha = local.dir_sha
   }
 
+}
+
+# This handler uses only the Python standard library and the runtime AWS SDK.
+module "email_tracking_lambda" {
+  source  = "terraform-aws-modules/lambda/aws"
+  version = "7.7.0"
+  count   = local.tracking_configured ? 1 : 0
+
+  function_name = local.tracking_name
+  description   = "Record SES events and expire TPET email tracking data"
+  runtime       = "python3.12"
+  handler       = "lambda_function.lambda_handler"
+  architectures = [var.lambda_architecture]
+  timeout       = 60
+  artifacts_dir = "${path.module}/.terraform/email_tracking"
+  source_path = [{
+    path     = "${local.source_path}/email_tracking"
+    patterns = ["!.*", ".*\\.py"]
+  }]
+
+  environment_variables = {
+    "DATABASE_NAME"                      = var.database_name
+    "RDS_CLUSTER_ARN"                    = module.aurora_postgresql_v2.cluster_arn
+    "RDS_CLUSTER_MASTER_USER_SECRET_ARN" = module.aurora_postgresql_v2.cluster_master_user_secret[0]["secret_arn"]
+    "TRACKING_TOPIC_ARN"                 = aws_sns_topic.tracking[0].arn
+  }
+
+  create_current_version_allowed_triggers = false
+  allowed_triggers = {
+    tracking_notifications = {
+      principal  = "sns.amazonaws.com"
+      source_arn = aws_sns_topic.tracking[0].arn
+    }
+    expire_tracking = {
+      principal  = "events.amazonaws.com"
+      source_arn = aws_cloudwatch_event_rule.expire_tracking[0].arn
+    }
+  }
+
+  attach_policy_statements = true
+  policy_statements = {
+    rds_data_access = {
+      effect    = "Allow"
+      actions   = ["rds-data:ExecuteStatement"]
+      resources = [module.aurora_postgresql_v2.cluster_arn]
+    }
+    secrets_manager_access = {
+      effect    = "Allow"
+      actions   = ["secretsmanager:GetSecretValue"]
+      resources = [module.aurora_postgresql_v2.cluster_master_user_secret[0]["secret_arn"]]
+    }
+  }
 }

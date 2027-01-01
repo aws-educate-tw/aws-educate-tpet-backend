@@ -43,7 +43,7 @@ def parse_field(col_name, field):
     if "stringValue" in field:
         value = field["stringValue"]
         # Handle JSONB type
-        if col_name in JSONB_COLUMNS:
+        if col_name in JSONB_COLUMNS or col_name == "open_tracking":
             try:
                 return json.loads(value)
             except json.JSONDecodeError:
@@ -102,7 +102,16 @@ class EmailRepository:
         self._resource_arn = RDS_CLUSTER_ARN
         self._secret_arn = RDS_CLUSTER_MASTER_USER_SECRET_ARN
 
-    def list_emails(self, filter_criteria_dict):
+    def tracking_owner(self, run_id):
+        """Return the owner row only for runs that require private tracking access."""
+        rows = self._execute(
+            "SELECT sender_id FROM runs WHERE run_id = :run_id AND track_opens",
+            [self._create_param("run_id", run_id)],
+            fetch=True,
+        )
+        return rows[0] if rows else None
+
+    def list_emails(self, filter_criteria_dict, *, include_tracking=False):
         """Get email list"""
         # Build base SQL
         sql_string = "SELECT * FROM emails WHERE 1=1 "
@@ -128,9 +137,52 @@ class EmailRepository:
             pagination_criteria_dict=filter_criteria_dict,
         )
 
-        # Execute query
+        # Apply pagination first. Tracking identifiers never leave the database.
+        if include_tracking:
+            sql_string = f"""
+                SELECT page.*, (
+                    SELECT json_agg(json_build_object(
+                        'status', CASE
+                            WHEN a.expires_at <= now() THEN 'EXPIRED'
+                            WHEN first_open.at IS NOT NULL THEN 'DETECTED'
+                            WHEN a.state = 'FAILED' THEN 'FAILED'
+                            WHEN a.state = 'PENDING' THEN 'PENDING'
+                            WHEN a.attempted_at + interval '60 days' <= now() THEN 'ENDED'
+                            ELSE 'NO_SIGNAL' END,
+                        'attempted_at', CASE WHEN a.expires_at > now() THEN a.attempted_at END,
+                        'first_opened_at', CASE WHEN a.expires_at > now() THEN first_open.at END
+                    ) ORDER BY a.attempted_at, a.tracking_id)
+                    FROM email_send_attempts a
+                    CROSS JOIN LATERAL (
+                        SELECT min(occurred_at) AS at FROM email_tracking_events
+                        WHERE tracking_id = a.tracking_id AND event_type = 'email.open'
+                    ) first_open
+                    WHERE a.email_id = page.email_id
+                ) AS open_tracking
+                FROM ({sql_string}) page
+                ORDER BY page.{sort_by} {sort_order}, page.email_id {sort_order}
+            """
         emails = self._execute(sql_string, sql_parameters_list, fetch=True)
-
+        for email in emails:
+            expired = email.pop("tracking_expired", False)
+            attempts = email.get("open_tracking") or []
+            if expired and include_tracking:
+                attempts.insert(
+                    0,
+                    {
+                        "status": "EXPIRED",
+                        "attempted_at": None,
+                        "first_opened_at": None,
+                    },
+                )
+            if not attempts:
+                state = "NOT_TRACKED"
+                if include_tracking and email["status"] in {"FAILED", "PENDING"}:
+                    state = email["status"]
+                attempts = [
+                    {"status": state, "attempted_at": None, "first_opened_at": None}
+                ]
+            email["open_tracking"] = attempts
         return emails
 
     def count_emails(self, filter_criteria_dict):
@@ -267,6 +319,7 @@ class EmailRepository:
                 key
                 not in (
                     "page",
+                    "offset",
                     "limit",
                     "sort_by",
                     "sort_order",
@@ -293,7 +346,7 @@ class EmailRepository:
         current_sql_string = sql_string_in
         limit = int(pagination_criteria_dict.get("limit", 10))
         page = int(pagination_criteria_dict.get("page", 1))
-        offset = (page - 1) * limit
+        offset = pagination_criteria_dict.get("offset", (page - 1) * limit)
 
         current_sql_string += " LIMIT :limit OFFSET :offset"
         sql_parameters_list_out.append({"name": "limit", "value": {"longValue": limit}})
@@ -342,7 +395,7 @@ class EmailRepository:
         """Execute SQL query"""
         try:
             if os.getenv("DEBUG_SQL", "false").lower() == "true":
-                logger.debug("Executing SQL:\n%s\nParams:\n%s", sql, parameters)
+                logger.debug("Executing SQL: %s", sql)
 
             response = self._rds_data.execute_statement(
                 resourceArn=self._resource_arn,
@@ -365,9 +418,7 @@ class EmailRepository:
                 for row in response["records"]
             ]
         except Exception as e:
-            logger.error(
-                "SQL execution failed: %s\nSQL: %s\nParams: %s", e, sql, parameters
-            )
+            logger.error("Email history query failed")
             raise EmailRepositoryError(
                 "SQL execution failed", sql, parameters, e
             ) from e

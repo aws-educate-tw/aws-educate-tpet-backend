@@ -142,9 +142,12 @@ class RunRepository:
         Retrieve the template and attachment file info stored on a run by upsert_run.
 
         :param run_id: The ID of the run
-        :return: Dict with template_file and attachment_files, or None if not found
+        :return: Files and the run's saved tracking settings, or None if not found
         """
-        sql = "SELECT template_file, attachment_files FROM runs WHERE run_id = :run_id"
+        sql = """
+            SELECT template_file, attachment_files, run_type, track_opens
+            FROM runs WHERE run_id = :run_id
+        """
         params = [
             {"name": "run_id", "value": {"stringValue": run_id}},
         ]
@@ -539,7 +542,7 @@ class RunRepository:
         """Execute SQL query"""
         try:
             if os.getenv("DEBUG_SQL", "false").lower() == "true":
-                logger.debug("Executing SQL:\n%s\nParams:\n%s", sql, parameters)
+                logger.debug("Executing SQL:\n%s", sql)
 
             response = self._rds_data.execute_statement(
                 resourceArn=self._resource_arn,
@@ -564,7 +567,5 @@ class RunRepository:
                 for row in response["records"]
             ]
         except Exception as e:
-            logger.error(
-                "SQL execution failed: %s\nSQL: %s\nParams: %s", e, sql, parameters
-            )
+            logger.error("SQL execution failed (%s)", type(e).__name__)
             raise RunRepositoryError("SQL execution failed", sql, parameters, e) from e

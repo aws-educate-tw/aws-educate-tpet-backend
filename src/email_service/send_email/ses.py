@@ -5,7 +5,7 @@ from email.mime.application import MIMEApplication
 from pathlib import Path
 
 import boto3
-import time_util
+from botocore.config import Config
 from botocore.exceptions import ClientError
 from certificate_generator import generate_certificate
 from email_util import attach_files_to_message, create_email_message
@@ -15,6 +15,13 @@ logger = logging.getLogger(__name__)
 logger.setLevel(logging.INFO)
 
 ses_client = boto3.client("ses", region_name="ap-northeast-1")
+# SendRawEmail has no idempotency key. A retry with the same tracking tag could
+# combine two actual deliveries under one attempt after a lost response.
+tracked_ses_client = boto3.client(
+    "ses",
+    region_name="ap-northeast-1",
+    config=Config(retries={"total_max_attempts": 1}),
+)
 
 
 def send_email_with_backoff_delay(delay_factor=1):
@@ -37,18 +44,20 @@ def send_email(
     run_id: str = None,
     cc: list[str] = None,
     bcc: list[str] = None,
-) -> tuple:
+    tracking_id: str | None = None,
+    configuration_set: str | None = None,
+) -> tuple[str | None, str]:
+    """Return the SES message ID and the result of this send operation."""
+    certificate_path = None
     try:
-        logger.info("Row data before formatting: %s", row)
         template_content = template_content.replace("\r", "")
 
         recipient_email = row.get("Email")
         if not recipient_email:
-            logger.warning("Email address not found in row: %s", row)
+            logger.warning("Email address missing from row")
             return None, "FAILED"
 
         formatted_row = {k: str(v) for k, v in row.items()}
-        logger.info("Formatted row: %s", formatted_row)
         formatted_content = replace_placeholders(template_content, formatted_row)
 
         msg = create_email_message(
@@ -64,7 +73,6 @@ def send_email(
 
         attach_files_to_message(msg, attachment_files)
         logger.info("Will generate certificate: %s", str(is_generate_certificate))
-        certificate_path = None
 
         if is_generate_certificate:
             participant_name = row.get("Name")
@@ -81,45 +89,54 @@ def send_email(
                     filename=f"{participant_name}_certificate.pdf",
                 )
                 msg.attach(attachment)
-                logger.info("Attached certificate for: %s", participant_name)
 
         # Implement a simple backoff delay logic to avoid throttling
         send_email_with_backoff_delay()
 
+        request = {
+            "Source": msg["From"],
+            "Destinations": [recipient_email] + (cc or []) + (bcc or []),
+            "RawMessage": {"Data": msg.as_string()},
+        }
+        client = ses_client
+        if tracking_id:
+            if (
+                not configuration_set
+                or cc
+                or bcc
+                or not any(
+                    part.get_content_type() == "text/html" for part in msg.walk()
+                )
+            ):
+                raise ValueError("Invalid tracked message")
+            request.update(
+                ConfigurationSetName=configuration_set,
+                Tags=[{"Name": "tracking_id", "Value": tracking_id}],
+            )
+            client = tracked_ses_client
+
         try:
-            # Send the email using the AWS SES client
-            response = ses_client.send_raw_email(
-                Source=msg["From"],
-                Destinations=[recipient_email] + (cc or []) + (bcc or []),
-                RawMessage={"Data": msg.as_string()},
-            )
-            logger.info("Email sent. Message ID: %s", response["MessageId"])
-
-            sent_time = time_util.get_current_utc_time()
-            logger.info(
-                "Email sent to %s at %s",
-                row.get("Email", "Unknown"),
-                sent_time,
-            )
-
-            # Delete the certificate file after successful email sending
-            if certificate_path:
-                Path(certificate_path).unlink()
-
-            return sent_time, "SUCCESS"
+            response = client.send_raw_email(**request)
+            return response["MessageId"], "SUCCESS"
         except ClientError as e:
-            error_code = e.response["Error"]["Code"]
-            error_message = e.response["Error"]["Message"]
-            logger.error("Failed to send email: %s - %s", error_code, error_message)
+            logger.error("SES send error (%s)", e.response["Error"]["Code"])
+            if (
+                tracking_id
+                and e.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+                >= 500
+            ):
+                return None, "PENDING"
         except Exception as e:
-            logger.error("Failed to send email to %s: %s", recipient_email, e)
+            logger.error("SES response unavailable (%s)", type(e).__name__)
+            if tracking_id:
+                return None, "PENDING"
     except Exception as e:
-        logger.error("Failed to process email for %s: %s", recipient_email, e)
-
-    if certificate_path:
-        try:
-            Path(certificate_path).unlink()
-        except Exception as e:
-            logger.error("Failed to delete certificate file: %s", e)
+        logger.error("Failed to prepare email (%s)", type(e).__name__)
+    finally:
+        if certificate_path:
+            try:
+                Path(certificate_path).unlink()
+            except OSError:
+                logger.error("Failed to delete certificate file")
 
     return None, "FAILED"

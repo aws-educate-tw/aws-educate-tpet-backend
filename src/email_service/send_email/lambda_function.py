@@ -32,20 +32,37 @@ def _parse_json_field(json_string, default_value=None, field_name="field"):
         try:
             return json.loads(json_string)
         except json.JSONDecodeError:
-            logger.warning(
-                "Could not parse JSON string for %s: %s. Using default: %s",
-                field_name,
-                json_string,
-                default_value,
-            )
+            logger.warning("Could not parse JSON for %s", field_name)
             return default_value
-    logger.warning(
-        "Unexpected type for %s: %s. Using default: %s",
-        field_name,
-        type(json_string),
-        default_value,
-    )
+    if json_string is not None:
+        logger.warning("Unexpected type for %s", field_name)
     return default_value
+
+
+def _start_tracking(run, email, row, cc, bcc) -> tuple[str | None, str | None]:
+    """Only explicitly opted-in HTML runs with one destination are eligible."""
+    configuration_set = os.getenv("SES_TRACKING_CONFIGURATION_SET", "").strip()
+    try:
+        days = int(os.getenv("OPEN_TRACKING_RETENTION_DAYS", "0"))
+    except ValueError:
+        days = 0
+    recipient = email["recipient_email"]
+    if (
+        not configuration_set
+        or days <= 60
+        or run.get("track_opens") is not True
+        or run.get("run_type") not in ("EMAIL", "RSVP")
+        or cc
+        or bcc
+        or row.get("Email") != recipient
+        or not re.fullmatch(r"[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+", recipient)
+    ):
+        return None, None
+
+    tracking_id = email_repository.start_send_attempt(
+        email["run_id"], email["email_id"], days
+    )
+    return tracking_id, configuration_set
 
 
 def process_email(email_data: dict) -> None:
@@ -61,7 +78,7 @@ def process_email(email_data: dict) -> None:
     logger.info("Ensuring database is awake before processing email %s", email_id)
 
     if not re.match(r"[^@]+@[^@]+\.[^@]+", recipient_email):
-        logger.warning("Invalid email address provided: %s", recipient_email)
+        logger.warning("Invalid email address")
         email_repository.update_email_status(
             run_id=run_id, email_id=email_id, status="FAILED"
         )
@@ -85,15 +102,15 @@ def process_email(email_data: dict) -> None:
         row_data = _parse_json_field(
             email_data.get("row_data"), default_value={}, field_name="row_data"
         )
-        cc_list = _parse_json_field(
-            email_data.get("cc"), default_value=[], field_name="cc"
-        )
-        bcc_list = _parse_json_field(
-            email_data.get("bcc"), default_value=[], field_name="bcc"
-        )
+        cc_list = _parse_json_field(email_data.get("cc") or [], field_name="cc")
+        bcc_list = _parse_json_field(email_data.get("bcc") or [], field_name="bcc")
+        if not isinstance(cc_list, list) or not isinstance(bcc_list, list):
+            raise ValueError("Invalid copy recipients")
 
-        # Send email
-        _, status = send_email(
+        tracking_id, configuration_set = _start_tracking(
+            run_files, email_data, row_data, cc_list, bcc_list
+        )
+        message_id, status = send_email(
             subject=email_data.get("subject"),
             template_content=template_content,
             row=row_data,  # Use parsed row_data
@@ -103,47 +120,38 @@ def process_email(email_data: dict) -> None:
             attachment_files=run_files["attachment_files"],
             is_generate_certificate=email_data.get("is_generate_certificate"),
             run_id=run_id,
-            cc=cc_list,  # Use parsed cc_list
-            bcc=bcc_list,  # Use parsed bcc_list
+            cc=cc_list,
+            bcc=bcc_list,
+            tracking_id=tracking_id,
+            configuration_set=configuration_set,
         )
+        if tracking_id:
+            if status == "PENDING":
+                # SES may have accepted this request. Leave reconciliation to its events.
+                return
+            try:
+                email_repository.finish_send_attempt(tracking_id, message_id)
+            except Exception:
+                # A database error must not trigger redelivery after SES acceptance.
+                logger.error("Could not persist tracked send result (%s)", status)
+            return
 
-        # Update the item in PostgreSQL (formerly DynamoDB)
         email_repository.update_email_status(
             run_id=run_id, email_id=email_id, status=status
         )
-
-        # Increment success count if email was sent successfully
         if status == "SUCCESS":
-            try:
-                run_repository.increment_success_email_count(run_id)
-            except Exception as repo_error:
-                logger.error("Error incrementing success count: %s", str(repo_error))
-                raise repo_error
-        elif status == "FAILED":
-            try:
-                run_repository.increment_failed_email_count(run_id)
-            except Exception as repo_error:
-                logger.error("Error incrementing failed count: %s", str(repo_error))
-                raise repo_error
-
+            run_repository.increment_success_email_count(run_id)
+        else:
+            run_repository.increment_failed_email_count(run_id)
     except Exception as e:
-        logger.error("Error processing email %s: %s", email_id, str(e))
-        # Ensure status is FAILED and increment failed count before re-raising
+        logger.error("Error processing email (%s)", type(e).__name__)
         email_repository.update_email_status(
             run_id=run_id, email_id=email_id, status="FAILED"
         )
-        try:
-            run_repository.increment_failed_email_count(run_id)
-        except Exception as repo_error:
-            logger.error(
-                "Error incrementing failed count after exception: %s", str(repo_error)
-            )
-            # Raise the repository error instead of the original error
-            raise repo_error
+        run_repository.increment_failed_email_count(run_id)
         run_repository.finalize_run_status_if_complete(run_id)
         raise
 
-    # Kept outside the try block so a failure here isn't recorded as a failed email
     run_repository.finalize_run_status_if_complete(run_id)
 
 
@@ -154,9 +162,6 @@ def lambda_handler(event, context):
     :param event: The event data from SQS
     :param context: The runtime information of the Lambda function
     """
-    # Log the start of Lambda execution and incoming event details
-    logger.info("Lambda triggered with event: %s", event)
-
     # Identify if the incoming event is a prewarm request
     if event.get("action") == "PREWARM":
         logger.info("Received a prewarm request. Skipping business logic.")
@@ -174,7 +179,7 @@ def lambda_handler(event, context):
             )
 
         except Exception as e:
-            logger.error("Error processing message: %s", e)
+            logger.error("Error processing message (%s)", type(e).__name__)
             raise
         finally:
             if SEND_EMAIL_SQS_QUEUE_URL:
@@ -183,11 +188,9 @@ def lambda_handler(event, context):
                         SEND_EMAIL_SQS_QUEUE_URL,
                         sqs_message["receipt_handle"],
                     )
-                    logger.info(
-                        "Deleted message from SQS: %s", sqs_message["receipt_handle"]
-                    )
+                    logger.info("Deleted message from SQS")
                 except Exception as e:
-                    logger.error("Error deleting SQS message: %s", e)
+                    logger.error("Error deleting SQS message (%s)", type(e).__name__)
             else:
                 logger.error(
                     "SQS_QUEUE_URL is not available: %s", SEND_EMAIL_SQS_QUEUE_URL

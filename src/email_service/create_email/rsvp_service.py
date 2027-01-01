@@ -43,9 +43,8 @@ class RSVPService:
             }
 
             logger.info(
-                "Calling RSVP service import_participant: run_id=%s, email=%s, campaign_id=%s",
+                "Calling RSVP service import_participant: run_id=%s, campaign_id=%s",
                 run_id,
-                email,
                 campaign_id,
             )
 
@@ -62,16 +61,14 @@ class RSVPService:
             return result
         except requests.exceptions.Timeout:
             logger.error(
-                "Request timed out for run_id: %s, email: %s",
+                "Request timed out for run_id: %s",
                 run_id,
-                email,
             )
             raise
         except requests.exceptions.RequestException as e:
             logger.error(
-                "Error in import_participant: %s (run_id=%s, email=%s)",
+                "Error in import_participant: %s (run_id=%s)",
                 e,
                 run_id,
-                email,
             )
             raise

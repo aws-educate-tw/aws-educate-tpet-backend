@@ -19,9 +19,8 @@ def delete_sqs_message(queue_url: str, receipt_handle: str) -> None:
     """
     try:
         sqs_client.delete_message(QueueUrl=queue_url, ReceiptHandle=receipt_handle)
-        logger.info("Deleted message from SQS: %s", receipt_handle)
     except Exception as e:
-        logger.error("Error deleting message from SQS: %s", e)
+        logger.error("Error deleting message from SQS (%s)", type(e).__name__)
         raise
 
 

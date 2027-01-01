@@ -87,8 +87,6 @@ def attach_files_to_message(msg, attachment_files):
             file_name = file_info.get("file_name")
             file_size = file_info.get("file_size")
 
-            logger.info("Processing file: %s", file_name)
-
             if s3_object_key and file_name:
                 # Read the file from S3 and attach it
                 file_content = read_file_from_s3(BUCKET_NAME, s3_object_key)
@@ -99,9 +97,8 @@ def attach_files_to_message(msg, attachment_files):
                 if file_size:
                     attachment.add_header("Content-Length", str(file_size))
                 msg.attach(attachment)
-                logger.info("Attached file: %s", file_name)
             else:
-                logger.warning("File info incomplete: %s", file_info)
+                logger.warning("Attachment metadata incomplete")
         except Exception as e:
-            logger.error("Error processing file attachment %s: %s", file_info, e)
+            logger.error("Error processing file attachment (%s)", type(e).__name__)
             # Continue to the next file rather than failing the entire email

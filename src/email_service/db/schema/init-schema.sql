@@ -3,6 +3,8 @@ CREATE TABLE IF NOT EXISTS RUNS (
     run_id VARCHAR(255) PRIMARY KEY,
     run_type VARCHAR(50) NOT NULL DEFAULT 'DIRECT', -- DIRECT or SPREADSHEET or WEBHOOK
 
+    track_opens BOOLEAN NOT NULL DEFAULT FALSE,
+
     -- RSVP Event Information Fields
     event_name VARCHAR(255),                            -- Event name
     event_location VARCHAR(500),                        -- Event location
@@ -56,6 +58,7 @@ CREATE TABLE IF NOT EXISTS EMAILS (
     created_at TIMESTAMP WITH TIME ZONE NOT NULL,
     display_name VARCHAR(255),
     is_generate_certificate BOOLEAN NOT NULL DEFAULT FALSE,
+    tracking_expired BOOLEAN NOT NULL DEFAULT FALSE,
     recipient_email VARCHAR(255) NOT NULL,
     recipient_name VARCHAR(255),
     reply_to VARCHAR(255),
@@ -72,6 +75,28 @@ CREATE TABLE IF NOT EXISTS EMAILS (
 
     CONSTRAINT fk_run FOREIGN KEY (run_id) REFERENCES RUNS(run_id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS email_send_attempts (
+    tracking_id VARCHAR(32) PRIMARY KEY,
+    email_id VARCHAR(255) NOT NULL REFERENCES emails(email_id) ON DELETE CASCADE,
+    attempted_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    state VARCHAR(12) NOT NULL DEFAULT 'PENDING' CHECK (state IN ('PENDING','ACCEPTED','FAILED')),
+    ses_message_id VARCHAR(255),
+    CHECK (expires_at > attempted_at)
+);
+
+CREATE INDEX IF NOT EXISTS idx_attempts_email ON email_send_attempts(email_id, attempted_at);
+CREATE INDEX IF NOT EXISTS idx_attempts_expiry ON email_send_attempts(expires_at);
+
+CREATE TABLE IF NOT EXISTS email_tracking_events (
+    event_id VARCHAR(32) PRIMARY KEY,
+    tracking_id VARCHAR(32) NOT NULL REFERENCES email_send_attempts(tracking_id) ON DELETE CASCADE,
+    event_type VARCHAR(16) NOT NULL CHECK (event_type IN ('email.open','email.delivery','email.bounce')),
+    occurred_at TIMESTAMPTZ NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tracking_events_attempt ON email_tracking_events(tracking_id, event_type, occurred_at);
 
 -- Create PARTICIPANT table for RSVP functionality
 CREATE TABLE IF NOT EXISTS PARTICIPANT (
