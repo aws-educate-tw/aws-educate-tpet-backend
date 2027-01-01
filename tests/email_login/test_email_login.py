@@ -39,7 +39,11 @@ def app(monkeypatch):
     monkeypatch.setattr(shared, "client", clients.__getitem__)
     monkeypatch.setattr(shared, "table", lambda: db)
     monkeypatch.setattr(shared, "secret", lambda: b"local-unit-test-only")
-    monkeypatch.setattr(api, "time", SimpleNamespace(time=lambda: NOW))
+    monkeypatch.setattr(
+        api,
+        "time",
+        SimpleNamespace(time=lambda: NOW, monotonic=lambda: 0, sleep=Mock()),
+    )
     monkeypatch.setattr(trigger, "time", api.time)
     db.get_item.return_value = {}
     db.update_item.return_value = {"Attributes": {"pk": shared.address_key(EMAIL)}}
@@ -100,8 +104,9 @@ def conflict():
     )
 
 
-def issue(app):
-    result = post(app, "request", {"email": EMAIL})
+def issue(app, return_path="/emailService"):
+    result = post(app, "request", {"email": EMAIL, "return_path": return_path})
+    reservation = app.db.update_item.call_args.kwargs["ExpressionAttributeValues"]
     assert result["statusCode"] == 202
     request_id = json.loads(result["body"])["request_id"]
     job = json.loads(app.worker.invoke.call_args.kwargs["Payload"])
@@ -115,6 +120,7 @@ def issue(app):
         "subject_id": values[":sub"],
         "masked_email": values[":mask"],
         "expires_at": NOW + 600,
+        "return_path": reservation[":path"],
     }
     app.db.get_item.return_value = {"Item": item}
     app.db.update_item.return_value = {"Attributes": item}
@@ -137,13 +143,87 @@ def test_request_defers_account_checks_and_stores_no_raw_proof(app):
     app.ses.send_email.assert_called_once()
 
 
-@pytest.mark.parametrize("seconds", [[59], [300, 240, 180, 120, 60]])
-def test_rolling_limits_keep_response_uniform(app, seconds):
+@pytest.mark.parametrize(
+    ("seconds", "retry_after"),
+    [([59], 1), ([300, 240, 180, 120, 60], 3300), ([3599, 240, 180, 120, 15], 45)],
+)
+def test_rolling_limits_keep_response_uniform(app, seconds, retry_after):
     app.db.get_item.return_value = {"Item": {"send_times": [NOW - s for s in seconds]}}
     result = post(app, "request", {"email": EMAIL})
-    assert result["statusCode"] == 202 and set(json.loads(result["body"])) == {
-        "request_id"
+    assert result["statusCode"] == 202
+    assert json.loads(result["body"]) == {"retry_after": retry_after}
+    app.db.update_item.assert_not_called()
+    app.worker.invoke.assert_not_called()
+    app.pool.admin_get_user.assert_not_called()
+
+
+@pytest.mark.parametrize("state", ["pending_id", "request_hash"])
+def test_resume_during_cooldown_does_not_change_expiry_or_reveal_eligibility(
+    app, state
+):
+    request_id = app.shared.address_key(EMAIL) + "." + "A" * 32
+    app.db.get_item.return_value = {
+        "Item": {
+            "send_times": [NOW - 20],
+            "expires_at": NOW + 580,
+            state: app.shared.digest("request", request_id),
+        }
     }
+    result = app.api.request_email(EMAIL, previous_request_id=request_id)
+    assert result["statusCode"] == 202
+    assert json.loads(result["body"]) == {
+        "request_id": request_id,
+        "expires_in": 580,
+        "retry_after": 40,
+    }
+    app.db.update_item.assert_not_called()
+    app.pool.admin_get_user.assert_not_called()
+    app.worker.invoke.assert_not_called()
+
+
+@pytest.mark.parametrize("match", [False, True])
+def test_hourly_limit_never_resumes_unmatched_or_expired_requests(app, match):
+    request_id = app.shared.address_key(EMAIL) + "." + "A" * 32
+    age = 600 if match else 100
+    app.db.get_item.return_value = {
+        "Item": {
+            "send_times": [NOW - s for s in [900, 840, 780, 720, age]],
+            "expires_at": NOW - age + 600,
+            "request_hash": app.shared.digest(
+                "request", request_id if match else "old"
+            ),
+        }
+    }
+    result = app.api.request_email(EMAIL, previous_request_id=request_id)
+    assert result["statusCode"] == 202
+    assert json.loads(result["body"]) == {"retry_after": 2700}
+    app.db.update_item.assert_not_called()
+    app.worker.invoke.assert_not_called()
+
+
+@pytest.mark.parametrize("match", [False, True])
+def test_losing_reservation_uses_winners_cooldown_only(app, match):
+    request_id = app.shared.address_key(EMAIL) + "." + "A" * 32
+    app.db.get_item.side_effect = [
+        {},
+        {
+            "Item": {
+                "send_times": [NOW - 3],
+                "expires_at": NOW + 597,
+                "pending_id": app.shared.digest(
+                    "request", request_id if match else "winner"
+                ),
+            }
+        },
+    ]
+    app.db.update_item.side_effect = conflict()
+    result = app.api.request_email(EMAIL, previous_request_id=request_id)
+    assert result["statusCode"] == 202
+    expected = {"retry_after": 57}
+    if match:
+        expected.update(request_id=request_id, expires_in=597)
+    assert json.loads(result["body"]) == expected
+    app.db.update_item.assert_called_once()
     app.worker.invoke.assert_not_called()
 
 
@@ -300,7 +380,11 @@ def test_verify_starts_custom_auth_only_and_never_returns_challenge_session(app)
         ClientId="email", AuthFlow="CUSTOM_AUTH", AuthParameters={"USERNAME": "tester"}
     )
     assert app.pool.respond_to_auth_challenge.call_args.kwargs["Session"] == "opaque"
-    assert json.loads(result["body"]) == {"access_token": "fixture", "expires_in": 3600}
+    assert json.loads(result["body"]) == {
+        "access_token": "fixture",
+        "expires_in": 3600,
+        "return_path": "/emailService",
+    }
     assert result["headers"]["Cache-Control"] == "no-store"
 
 
@@ -308,13 +392,18 @@ def test_resend_invalidates_previous_generation_and_ttl_does_not_define_expirati
     app.db.get_item.return_value = {
         "Item": {"last_sent": NOW - 60, "send_times": [NOW - 3600, NOW - 60]}
     }
-    assert post(app, "request", {"email": EMAIL})["statusCode"] == 202
+    result = app.api.request_email(EMAIL, return_path="/emailHistory")
+    assert result["statusCode"] == 202 and set(json.loads(result["body"])) == {
+        "request_id"
+    }
     write = app.db.update_item.call_args.kwargs
     values = write["ExpressionAttributeValues"]
     assert values[":times"] == [NOW - 60, NOW]
     assert values[":expires"] == NOW + 600 < values[":ttl"]
     assert write["ExpressionAttributeNames"]["#ttl"] == "ttl"
     assert "last_sent = :previous" in write["ConditionExpression"]
+    assert "return_path = :path" in write["UpdateExpression"]
+    assert values[":path"] == "/emailHistory"
     assert "REMOVE request_hash, otp_hash, link_hash" in write["UpdateExpression"]
     app.db.update_item.side_effect = conflict()
     app.api.lambda_handler(
@@ -355,7 +444,7 @@ def test_delivery_failure_has_no_sensitive_context_in_traceback(app, caplog):
 def test_otp_through_all_custom_challenges(app, monkeypatch, wrong_attempts):
     # Use the actual mailed code, including its leading zero, as the API input.
     monkeypatch.setattr(app.api.secrets, "randbelow", lambda _: 1234567)
-    otp, link = issue(app)
+    otp, link = issue(app, "/emailHistory/run-42")
     assert otp["code"] == "01234567"
     item = app.db.get_item.return_value["Item"]
     item["attempts"] = 0
@@ -414,6 +503,105 @@ def test_otp_through_all_custom_challenges(app, monkeypatch, wrong_attempts):
     else:
         result = post(app, "verify", otp)
     assert result["statusCode"] == 200
-    assert json.loads(result["body"]) == {"access_token": "fixture", "expires_in": 3600}
+    assert json.loads(result["body"]) == {
+        "access_token": "fixture",
+        "expires_in": 3600,
+        "return_path": "/emailHistory/run-42",
+    }
     assert post(app, "verify", otp)["statusCode"] == 400
     assert post(app, "verify", link)["statusCode"] == 400
+
+
+def test_preserve_alias_case_during_lookup_and_normalize_only_address_key(app):
+    email = "Tester@Example.test"
+    result = post(app, "request", {"email": f" {email} "})
+    assert json.loads(result["body"])["request_id"].startswith(
+        app.shared.address_key(EMAIL) + "."
+    )
+    job = json.loads(app.worker.invoke.call_args.kwargs["Payload"])
+    app.api.lambda_handler(job, None)
+    app.pool.admin_get_user.assert_called_once_with(UserPoolId="pool", Username=email)
+    assert app.ses.send_email.call_args.kwargs["Destination"]["ToAddresses"] == [EMAIL]
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "https://example.test",
+        "//example.test",
+        r"/emailHistory/a\b",
+        "/emailHistory/..",
+        "/campaignService?x=1",
+        "/webhookRecords/abc#x",
+        "/emailHistory/" + "a" * 250,
+    ],
+)
+def test_restrict_return_path_at_request_and_redemption(app, path):
+    _, link = issue(app, path)
+    item = app.db.get_item.return_value["Item"]
+    assert item["return_path"] == "/emailService"
+    item["return_path"] = path
+    app.pool.initiate_auth.return_value = {
+        "ChallengeName": "CUSTOM_CHALLENGE",
+        "Session": "fixture",
+    }
+    app.pool.respond_to_auth_challenge.return_value = {
+        "AuthenticationResult": {"AccessToken": "fixture", "ExpiresIn": 3600}
+    }
+    assert (
+        json.loads(post(app, "verify", link)["body"])["return_path"] == "/emailService"
+    )
+
+
+@pytest.mark.parametrize("account", ["eligible", "missing", "mfa", "service"])
+@pytest.mark.parametrize("elapsed", [0.01, 1.5, 4.8])
+def test_invalid_verification_has_common_response_and_time_floor(app, account, elapsed):
+    if account == "eligible":
+        otp, _ = issue(app)
+        app.pool.initiate_auth.return_value = {
+            "ChallengeName": "CUSTOM_CHALLENGE",
+            "Session": "fixture",
+        }
+        app.pool.respond_to_auth_challenge.side_effect = ClientError(
+            {"Error": {"Code": "NotAuthorizedException"}}, "RespondToAuthChallenge"
+        )
+    else:
+        if account == "missing":
+            app.pool.admin_get_user.side_effect = ClientError(
+                {"Error": {"Code": "UserNotFoundException"}}, "AdminGetUser"
+            )
+        elif account == "mfa":
+            app.pool.admin_get_user.return_value["UserMFASettingList"] = [
+                "SOFTWARE_TOKEN_MFA"
+            ]
+        else:
+            app.pool.admin_get_user.return_value["Username"] = "SurveyCake"
+        otp = json.loads(post(app, "request", {"email": EMAIL})["body"])
+        app.api.lambda_handler(
+            json.loads(app.worker.invoke.call_args.kwargs["Payload"]), None
+        )
+        app.ses.send_email.assert_not_called()
+    app.api.time.monotonic = Mock(side_effect=[0, elapsed])
+    result = post(app, "verify", dict(otp, code="00000000"))
+    assert result == app.api.response(400, error="Invalid or expired request")
+    app.api.time.sleep.assert_called_once_with(pytest.approx(5.0 - elapsed))
+
+
+@pytest.mark.parametrize("route", ["request", "preview", "verify"])
+def test_unavailable_dependency_does_not_report_a_bad_proof(app, route):
+    _, link = issue(app)
+    app.db.get_item.side_effect = ClientError(
+        {"Error": {"Code": "ThrottlingException", "Message": EMAIL}}, "GetItem"
+    )
+    data = {"email": EMAIL} if route == "request" else link
+    assert post(app, route, data) == app.api.response(503, error="Unavailable")
+    if route == "verify":
+        app.api.time.sleep.assert_called_once_with(5.0)
+    else:
+        app.api.time.sleep.assert_not_called()
+
+
+def test_slow_failures_are_not_delayed_further(app):
+    app.api.time.monotonic = Mock(side_effect=[0, 8.0])
+    assert post(app, "verify", {})["statusCode"] == 400
+    app.api.time.sleep.assert_not_called()

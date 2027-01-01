@@ -10,7 +10,7 @@ resource "aws_lambda_function" "login" {
   for_each         = local.functions
   function_name    = "${local.name}-${each.key}"
   filename         = local.zip
-  source_code_hash = filebase64sha256(local.zip)
+  source_code_hash = fileexists(local.zip) ? filebase64sha256(local.zip) : null
   role             = aws_iam_role.login[each.key].arn
   handler          = "${each.key}.lambda_handler"
   runtime          = "python3.12"
@@ -27,6 +27,10 @@ resource "aws_lambda_function" "login" {
   tags       = local.tags
   depends_on = [aws_cloudwatch_log_group.login, aws_iam_role_policy.login]
   lifecycle {
+    precondition {
+      condition     = fileexists(local.zip)
+      error_message = "Run python email_login/package.py from terraform/cognito before planning dev."
+    }
     precondition {
       condition     = !var.enabled || alltrue([for account in ["surveycake", "postman"] : contains(local.service_accounts, account)])
       error_message = "The dev service registry must include both automated token refresh accounts."

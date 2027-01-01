@@ -64,7 +64,7 @@ def verify(request, username):
         shared.update(
             pk,
             "request_hash = :request AND subject_id = :sub AND expires_at > :now",
-            "REMOVE request_hash, link_hash, otp_hash, subject_id, account_name, masked_email, #attempts",
+            "REMOVE request_hash, link_hash, otp_hash, subject_id, account_name, masked_email, return_path, #attempts",
             {
                 ":request": item["request_hash"],
                 ":sub": attrs["sub"],
@@ -118,8 +118,10 @@ def lambda_handler(event, context):
     elif source == "VerifyAuthChallengeResponse_Authentication":
         try:
             correct = verify(request, event["userName"])
-        except Exception:
+        except (KeyError, TypeError, ValueError):
             correct = False
+        except Exception:
+            raise RuntimeError("Email verification unavailable") from None
         event["response"] = {"answerCorrect": correct}
     else:
         raise ValueError("Invalid challenge")

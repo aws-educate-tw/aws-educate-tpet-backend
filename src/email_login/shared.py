@@ -49,7 +49,7 @@ def secret():
     )["Parameter"]
     value = parameter["Value"].encode()
     if parameter["Type"] != "SecureString" or len(value) < 32:
-        raise ValueError("Invalid email sign-in configuration")
+        raise RuntimeError("Invalid email sign-in configuration")
     return value
 
 

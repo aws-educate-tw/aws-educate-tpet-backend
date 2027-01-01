@@ -27,6 +27,12 @@ For local integration on the same machine, use `-var=email_login_origin=http://l
 
 The Next.js dev site reads `EMAIL_LOGIN_API_URL` from the `dev_email_login_api` output and `EMAIL_LOGIN_ORIGIN` from the exact dev site origin. The API expects JSON POST requests to `/request`, `/preview` and `/verify`. It does not set browser cookies. The same-origin Next.js action sets the session cookies after a successful verification. The opt-in page is `/login?emailLogin=1`. Preview shows a masked destination. Only explicit confirmation signs in the receiving browser. There is no polling or transfer of a session between devices.
 
+The request accepts an optional protected TPET pathname. It stores only a recognized route, without query parameters or a fragment. The verification response supplies that destination on either device and defaults to `/emailService`. A resend during cooldown returns the remaining wait. It resumes the previous request only when the same browser still has its matching request ID and never extends expiration.
+
+Verification failures have a five-second minimum response time to cover normal Cognito processing. Check elapsed times separately under dev load, including cold starts. Slow dependencies can exceed this minimum. HTTP 400 means invalid or expired input. HTTP 503 means the feature or a dependency is unavailable.
+
+Before enabling shared dev email sign-in, review the shared authorizer's access-token type and approved app clients, and deploy the separate log cleanup. Confirm compatibility with all existing clients, including password sign-in and automated refresh jobs.
+
 ## Validate and roll back
 
 Run `python -m pytest tests/email_login` from the backend root. Follow `tests/email_login_regression/README.md` for the password baseline. Test the email link, OTP, old session, identity and normal protected APIs on a disposable fixture. Keep sensitive data out of evidence. Never use real password or bearer traffic on an application path that still logs request bodies or headers.
