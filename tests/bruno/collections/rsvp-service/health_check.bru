@@ -1,0 +1,41 @@
+meta {
+  name: Health check
+  type: http
+  seq: 10
+}
+
+get {
+  url: https://{{environment}}-rsvp-service-internal-api-tpet.aws-educate.tw/rsvp-service/{{environment}}/health
+  body: none
+  auth: inherit
+}
+
+script:post-response {
+  test("Status code is 200", function () {
+      expect(res.getStatus()).to.equal(200);
+  });
+
+  test("Response is JSON", function () {
+      expect(res.getHeader("Content-Type")).to.include("application/json");
+  });
+
+  const jsonData = res.getBody();
+
+  test("Service is healthy", function () {
+      expect(jsonData.status).to.eql("HEALTHY");
+  });
+
+  test("Response identifies the RSVP service and environment", function () {
+      expect(jsonData.service).to.eql("rsvp-service");
+      expect(jsonData.environment).to.eql(bru.getEnvVar("environment"));
+  });
+
+  test("checked_at is an ISO 8601 UTC timestamp", function () {
+      expect(jsonData.checked_at).to.match(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+  });
+}
+
+settings {
+  encodeUrl: true
+  forwardAuthorizationHeader: false
+}

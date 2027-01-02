@@ -1899,6 +1899,62 @@
           "body": "{\n    \"message\": \"campaign updated successfully\",\n    \"campaign_id\": \"evt_6949869159a9476e8fa19319a20081a6\",\n    \"campaign_name\": \"2026 全球開發者大會 test\",\n    \"campaign_start_time\": \"2026-05-20T10:00:00Z\",\n    \"campaign_end_time\": \"2026-05-25T18:00:00Z\",\n    \"campaign_location\": \"台北市信義區\",\n    \"campaign_created_at\": \"2026-04-17T11:26:39Z\",\n    \"updated_at\": \"2026-06-07T09:54:07Z\",\n    \"is_active\": false\n}"
         }
       ]
+    },
+    {
+      "name": "Health check",
+      "event": [
+        {
+          "listen": "test",
+          "script": {
+            "exec": [
+              "pm.test(\"Status code is 200\", function () {",
+              "    pm.response.to.have.status(200);",
+              "});",
+              "",
+              "pm.test(\"Response is JSON\", function () {",
+              "    pm.expect(pm.response.headers.get(\"Content-Type\")).to.include(\"application/json\");",
+              "});",
+              "",
+              "const jsonData = pm.response.json();",
+              "",
+              "pm.test(\"Service is healthy\", function () {",
+              "    pm.expect(jsonData.status).to.eql(\"HEALTHY\");",
+              "});",
+              "",
+              "pm.test(\"Response identifies the RSVP service and environment\", function () {",
+              "    pm.expect(jsonData.service).to.eql(\"rsvp-service\");",
+              "    pm.expect(jsonData.environment).to.eql(pm.environment.get(\"environment\"));",
+              "});",
+              "",
+              "pm.test(\"checked_at is an ISO 8601 UTC timestamp\", function () {",
+              "    pm.expect(jsonData.checked_at).to.match(/^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$/);",
+              "});"
+            ],
+            "type": "text/javascript",
+            "packages": {},
+            "requests": {}
+          }
+        }
+      ],
+      "request": {
+        "method": "GET",
+        "header": [],
+        "url": {
+          "raw": "https://{{environment}}-rsvp-service-internal-api-tpet.aws-educate.tw/rsvp-service/{{environment}}/health",
+          "protocol": "https",
+          "host": [
+            "{{environment}}-rsvp-service-internal-api-tpet",
+            "aws-educate",
+            "tw"
+          ],
+          "path": [
+            "rsvp-service",
+            "{{environment}}",
+            "health"
+          ]
+        }
+      },
+      "response": []
     }
   ],
   "event": [
