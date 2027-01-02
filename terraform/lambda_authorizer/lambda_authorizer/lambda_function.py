@@ -14,6 +14,15 @@ logger.setLevel(logging.INFO)
 
 COGNITO_USER_POOL_ID = os.getenv("COGNITO_USER_POOL_ID")
 COGNITO_CLIENT_ID = os.getenv("COGNITO_CLIENT_ID")
+DEV_CLIENT_IDS = {
+    client_id
+    for client_id in (
+        COGNITO_CLIENT_ID,
+        os.getenv("COGNITO_EMAIL_CLIENT_ID"),
+        os.getenv("COGNITO_SITE_CLIENT_ID"),
+    )
+    if client_id
+}
 CURRENT_AWS_REGION = os.getenv("CURRENT_AWS_REGION")
 COGNITO_ISSUER = (
     f"https://cognito-idp.{CURRENT_AWS_REGION}.amazonaws.com/{COGNITO_USER_POOL_ID}"
@@ -102,13 +111,22 @@ def verify_jwt(token):
             audience=COGNITO_CLIENT_ID,
             issuer=COGNITO_ISSUER,
         )
+        # Cognito access tokens identify the issuing app with client_id, not aud.
+        if os.getenv("ENVIRONMENT") == "dev" and (
+            decoded_token.get("token_use") != "access"
+            or decoded_token.get("client_id") not in DEV_CLIENT_IDS
+            or not decoded_token.get("sub")
+            or not isinstance(decoded_token.get("exp"), int)
+            or decoded_token["exp"] <= time.time()
+        ):
+            return False
         logger.info("JWT successfully verified")
         return decoded_token
-    except JWTError as e:
-        logger.error("JWT verification error: %s", e)
+    except JWTError:
+        logger.error("JWT verification failed")
         return False
-    except Exception as e:
-        logger.error("Unexpected error during JWT verification: %s", e)
+    except Exception:
+        logger.error("Unexpected error during JWT verification")
         return False
 
 
@@ -130,8 +148,6 @@ def lambda_handler(event, context):
 
     headers = event.get("headers", {})
     authorization_header = headers.get("authorization", "")
-
-    logger.info("Received Authorization header: %s", authorization_header)
 
     if not authorization_header.startswith("Bearer "):
         logger.info("Authorization header missing or does not start with 'Bearer '")

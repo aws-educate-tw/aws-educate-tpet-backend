@@ -22,6 +22,10 @@ resource "aws_lambda_function" "login" {
       LOGIN_ORIGIN = var.origin
       SENDER       = local.sender
       SES_REGION   = "ap-northeast-1"
+      } : {}, each.key == "trigger" && var.outline_client_id != "" ? {
+      OUTLINE_CLIENT_ID = var.outline_client_id
+      } : {}, each.key == "trigger" && var.web_client_id != "" ? {
+      WEB_CLIENT_ID = var.web_client_id
     } : {})
   }
   tags       = local.tags
@@ -32,7 +36,7 @@ resource "aws_lambda_function" "login" {
       error_message = "Run python email_login/package.py from terraform/cognito before planning dev."
     }
     precondition {
-      condition     = !var.enabled || alltrue([for account in ["surveycake", "postman"] : contains(local.service_accounts, account)])
+      condition     = (!var.enabled && var.outline_client_id == "") || alltrue([for account in ["surveycake", "postman"] : contains(local.service_accounts, account)])
       error_message = "The dev service registry must include both automated token refresh accounts."
     }
   }

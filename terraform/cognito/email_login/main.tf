@@ -1,6 +1,14 @@
 variable "pool_id" { type = string }
 variable "origin" { type = string }
 variable "enabled" { type = bool }
+variable "web_client_id" {
+  type     = string
+  nullable = false
+}
+variable "outline_client_id" {
+  type     = string
+  nullable = false
+}
 
 data "aws_caller_identity" "current" {}
 data "aws_region" "current" {}
@@ -52,7 +60,7 @@ resource "aws_cognito_user_pool_client" "email" {
   }
   lifecycle {
     precondition {
-      condition     = local.account == "590183954202" && data.aws_region.current.name == "us-east-1" && startswith(var.pool_id, "us-east-1_")
+      condition     = local.account == "590183954202" && data.aws_region.current.region == "us-east-1" && startswith(var.pool_id, "us-east-1_")
       error_message = "This pilot may only run in TPET dev."
     }
   }
@@ -61,4 +69,8 @@ resource "aws_cognito_user_pool_client" "email" {
 output "trigger_arn" {
   value      = aws_lambda_function.login["trigger"].arn
   depends_on = [aws_lambda_permission.cognito]
+}
+
+output "client_id" {
+  value = aws_cognito_user_pool_client.email.id
 }

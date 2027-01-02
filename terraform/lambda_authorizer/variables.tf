@@ -20,6 +20,20 @@ variable "domain_name" {
 
 variable "lambda_architecture" {
   description = "CPU architecture for container image"
-  type    = string
-  default = "x86_64"
+  type        = string
+  default     = "x86_64"
+}
+
+variable "dev_email_login_client_id" {
+  description = "Optional public client ID from the dev Cognito dev_email_login_client_id output."
+  type        = string
+  default     = ""
+  nullable    = false
+}
+
+variable "dev_site_login_client_id" {
+  description = "Optional public client ID from the approved dev Cognito dev_site_login_client_id output."
+  type        = string
+  default     = ""
+  nullable    = false
 }

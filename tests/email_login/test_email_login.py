@@ -64,6 +64,56 @@ def app(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    "client_id,username,verified,status,registry,allowed",
+    [
+        ("outline", "human", "true", "CONFIRMED", "robot", True),
+        ("outline", "Robot", "true", "CONFIRMED", "robot", False),
+        ("outline", "human", "true", "UNCONFIRMED", "robot", False),
+        ("outline", "human", "true", "FORCE_CHANGE_PASSWORD", "robot", False),
+        ("outline", "human", "false", "CONFIRMED", "robot", False),
+        ("outline", "human", "true", "CONFIRMED", "", False),
+        ("web", "human", "true", "CONFIRMED", "robot", True),
+        ("web", "Robot", "true", "CONFIRMED", "robot", False),
+        ("web", "human", "true", "UNCONFIRMED", "robot", False),
+        ("web", "human", "false", "CONFIRMED", "robot", False),
+        ("web", "human", "true", "CONFIRMED", "", False),
+        ("password", "Robot", "false", "FORCE_CHANGE_PASSWORD", "", True),
+        ("email", "human", "true", "CONFIRMED", "", True),
+    ],
+)
+def test_pre_auth_scope(app, monkeypatch, client_id, username, verified, status, registry, allowed):
+    monkeypatch.setenv("OUTLINE_CLIENT_ID", "outline")
+    monkeypatch.setenv("WEB_CLIENT_ID", "web")
+    monkeypatch.setenv("SERVICE_ACCOUNTS", registry)
+    monkeypatch.setenv("EMAIL_LOGIN_ENABLED", "false")
+    event = {
+        "triggerSource": "PreAuthentication_Authentication",
+        "userPoolId": "pool",
+        "userName": username,
+        "callerContext": {"clientId": client_id},
+        "request": {"userAttributes": {
+            "email_verified": verified, "cognito:user_status": status,
+        }},
+        "response": {},
+    }
+    if allowed:
+        assert app.trigger.lambda_handler(event, None) is event
+    else:
+        with pytest.raises(ValueError, match="Sign-in unavailable"):
+            app.trigger.lambda_handler(event, None)
+    assert not app.pool.mock_calls and not app.db.mock_calls
+
+
+def test_password_during_pilot_detach(app, monkeypatch):
+    monkeypatch.delenv("OUTLINE_CLIENT_ID", raising=False)
+    event = {
+        "triggerSource": "PreAuthentication_Authentication",
+        "callerContext": {"clientId": "password"},
+    }
+    assert app.trigger.lambda_handler(event, None) is event
+
+
 def post(app, route, data, origin=ORIGIN):
     return app.api.lambda_handler(
         {

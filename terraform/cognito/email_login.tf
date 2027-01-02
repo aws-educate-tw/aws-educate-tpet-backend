@@ -20,14 +20,29 @@ data "aws_ssm_parameter" "existing_dev_pool" {
   with_decryption = false
 }
 
+data "aws_cognito_user_pool_clients" "dev" {
+  count        = local.prepare_login ? 1 : 0
+  user_pool_id = nonsensitive(data.aws_ssm_parameter.existing_dev_pool[0].value)
+}
+
 module "email_login" {
-  count   = var.environment == "dev" ? 1 : 0
-  source  = "./email_login"
-  pool_id = nonsensitive(data.aws_ssm_parameter.existing_dev_pool[0].value)
-  origin  = var.email_login_origin
-  enabled = var.email_login_enabled
+  count         = var.environment == "dev" ? 1 : 0
+  source        = "./email_login"
+  pool_id       = nonsensitive(data.aws_ssm_parameter.existing_dev_pool[0].value)
+  origin        = var.email_login_origin
+  enabled       = var.email_login_enabled
+  web_client_id = var.dev_web_login_check ? aws_cognito_user_pool_client.web_check[0].id : ""
+  outline_client_id = local.prepare_login ? one([
+    for i, name in data.aws_cognito_user_pool_clients.dev[0].client_names :
+    data.aws_cognito_user_pool_clients.dev[0].client_ids[i] if name == "documentation-dev-outline"
+  ]) : ""
 }
 
 output "dev_email_login_api" {
   value = try(module.email_login[0].api_url, null)
+}
+
+output "dev_email_login_client_id" {
+  description = "Public custom-challenge client ID for the dev TPET authorizer."
+  value       = try(module.email_login[0].client_id, null)
 }
