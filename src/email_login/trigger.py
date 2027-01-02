@@ -75,7 +75,34 @@ def verify(request, username):
     )
 
 
+def check_managed_login(event):
+    # This hook is pool-wide. Never put registry lookups or network calls on
+    # the existing TPET password and custom-auth paths.
+    if event["callerContext"]["clientId"] not in (
+        os.getenv("OUTLINE_CLIENT_ID"),
+        os.getenv("WEB_CLIENT_ID"),
+        os.getenv("PREVIEW_CLIENT_ID"),
+    ):
+        return event
+    if event["request"].get("userNotFound"):
+        return event
+    attrs = event["request"]["userAttributes"]
+    accounts = os.getenv("SERVICE_ACCOUNTS", "").strip()
+    if (
+        event["userPoolId"] != os.environ["POOL_ID"]
+        or not accounts
+        or event["userName"].casefold() in accounts.casefold().split(",")
+        or attrs.get("email_verified") != "true"
+        or attrs.get("cognito:user_status") != "CONFIRMED"
+    ):
+        raise ValueError("Sign-in unavailable")
+    return event
+
+
 def lambda_handler(event, context):
+    if event.get("triggerSource") == "PreAuthentication_Authentication":
+        return check_managed_login(event)
+
     if (
         not shared.enabled()
         or event.get("userPoolId") != os.environ["POOL_ID"]

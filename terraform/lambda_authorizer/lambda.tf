@@ -12,6 +12,29 @@ data "aws_ssm_parameter" "aws_educate_tpet_cognito_client_id" {
   name = "${var.environment}-aws_educate_tpet_cognito_client_id"
 }
 
+# Verify explicitly pinned IDs against pool metadata, without reading client secrets.
+data "aws_cognito_user_pool_clients" "dev" {
+  count        = var.dev_email_login_client_id != "" || var.dev_site_login_client_id != "" ? 1 : 0
+  user_pool_id = data.aws_ssm_parameter.aws_educate_tpet_cognito_user_pool_id.value
+
+  lifecycle {
+    precondition {
+      condition     = var.environment == "dev" && var.aws_region == "us-east-1" && data.aws_caller_identity.this.account_id == "590183954202"
+      error_message = "Additional TPET clients are restricted to the dev pool in us-east-1."
+    }
+    postcondition {
+      condition = (
+        (var.dev_email_login_client_id == "" || lookup(zipmap(self.client_ids, self.client_names), var.dev_email_login_client_id, "") == "dev-tpet-email-login") &&
+        (var.dev_site_login_client_id == "" || contains(
+          ["dev-tpet-web-shared", "dev-tpet-web-preview-139"],
+          lookup(zipmap(self.client_ids, self.client_names), var.dev_site_login_client_id, "")
+        ))
+      )
+      error_message = "Each pinned ID must match its intended TPET dev client."
+    }
+  }
+}
+
 resource "random_string" "this" {
   length  = 4
   special = false
@@ -66,15 +89,19 @@ module "lambda_authorizer_lambda" {
   publish = true # Whether to publish creation/change as new Lambda Function Version.
 
 
-  environment_variables = {
-    "ENVIRONMENT"          = var.environment,
-    "SERVICE"              = var.service_underscore
-    "CURRENT_AWS_REGION"   = var.aws_region
-    "COGNITO_USER_POOL_ID" = data.aws_ssm_parameter.aws_educate_tpet_cognito_user_pool_id.value
-    "COGNITO_CLIENT_ID"    = data.aws_ssm_parameter.aws_educate_tpet_cognito_client_id.value
-  }
-
-
+  environment_variables = merge(
+    {
+      "ENVIRONMENT"          = var.environment
+      "SERVICE"              = var.service_underscore
+      "CURRENT_AWS_REGION"   = var.aws_region
+      "COGNITO_USER_POOL_ID" = data.aws_ssm_parameter.aws_educate_tpet_cognito_user_pool_id.value
+      "COGNITO_CLIENT_ID"    = data.aws_ssm_parameter.aws_educate_tpet_cognito_client_id.value
+    },
+    var.environment == "dev" ? {
+      COGNITO_EMAIL_CLIENT_ID = var.dev_email_login_client_id
+      COGNITO_SITE_CLIENT_ID  = var.dev_site_login_client_id
+    } : {}
+  )
 
   allowed_triggers = {
     AllowExecutionFromAPIGateway = {
@@ -97,6 +124,8 @@ module "lambda_authorizer_lambda" {
 }
 
 module "lambda_authorizer_docker_image" {
+  platform = var.lambda_architecture == "arm64" ? "linux/arm64" : "linux/amd64"
+
   source  = "terraform-aws-modules/lambda/aws//modules/docker-build"
   version = "7.7.0"
 

@@ -27,7 +27,7 @@ resource "aws_iam_role_policy" "login" {
       {
         Effect   = "Allow"
         Action   = ["dynamodb:GetItem", "dynamodb:UpdateItem"]
-        Resource = aws_dynamodb_table.challenge.arn
+        Resource = aws_dynamodb_table.email_login_challenge.arn
       },
       {
         Effect   = "Allow"
@@ -40,6 +40,16 @@ resource "aws_iam_role_policy" "login" {
         Resource = local.pool_arn
       }
       ], each.key == "api" ? [
+      {
+        Effect   = "Allow"
+        Action   = "dynamodb:UpdateItem"
+        Resource = data.aws_dynamodb_table.login_rate_limit.arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = data.aws_ssm_parameter.login_rate_key.arn
+      },
       {
         Effect   = "Allow"
         Action   = "lambda:InvokeFunction"

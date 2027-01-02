@@ -18,12 +18,13 @@ NOW = 12345678
 
 @pytest.fixture()
 def app(monkeypatch):
-    monkeypatch.syspath_prepend(
-        str(Path(__file__).resolve().parents[2] / "src/email_login")
-    )
+    src = Path(__file__).resolve().parents[2] / "src"
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.syspath_prepend(str(src / "email_login"))
     shared = importlib.import_module("shared")
     api = importlib.import_module("api")
     trigger = importlib.import_module("trigger")
+    monkeypatch.setattr(api, "login_rate_limit", Mock(guard=Mock(return_value=None)))
     for key, value in {
         "POOL_ID": "pool",
         "CLIENT_ID": "email",
@@ -64,6 +65,67 @@ def app(monkeypatch):
     )
 
 
+@pytest.mark.parametrize(
+    "client_id,username,verified,status,registry,allowed",
+    [
+        ("outline", "human", "true", "CONFIRMED", "robot", True),
+        ("outline", "Robot", "true", "CONFIRMED", "robot", False),
+        ("outline", "human", "true", "UNCONFIRMED", "robot", False),
+        ("outline", "human", "true", "FORCE_CHANGE_PASSWORD", "robot", False),
+        ("outline", "human", "false", "CONFIRMED", "robot", False),
+        ("outline", "human", "true", "CONFIRMED", "", False),
+        ("web", "human", "true", "CONFIRMED", "robot", True),
+        ("web", "Robot", "true", "CONFIRMED", "robot", False),
+        ("web", "human", "true", "UNCONFIRMED", "robot", False),
+        ("web", "human", "false", "CONFIRMED", "robot", False),
+        ("web", "human", "true", "CONFIRMED", "", False),
+        ("preview", "human", "true", "CONFIRMED", "robot", True),
+        ("preview", "Robot", "true", "CONFIRMED", "robot", False),
+        ("preview", "human", "true", "UNCONFIRMED", "robot", False),
+        ("preview", "human", "false", "CONFIRMED", "robot", False),
+        ("preview", "human", "true", "CONFIRMED", "", False),
+        ("password", "Robot", "false", "FORCE_CHANGE_PASSWORD", "", True),
+        ("email", "human", "true", "CONFIRMED", "", True),
+    ],
+)
+def test_pre_auth_scope(
+    app, monkeypatch, client_id, username, verified, status, registry, allowed
+):
+    monkeypatch.setenv("OUTLINE_CLIENT_ID", "outline")
+    monkeypatch.setenv("WEB_CLIENT_ID", "web")
+    monkeypatch.setenv("PREVIEW_CLIENT_ID", "preview")
+    monkeypatch.setenv("SERVICE_ACCOUNTS", registry)
+    monkeypatch.setenv("EMAIL_LOGIN_ENABLED", "false")
+    event = {
+        "triggerSource": "PreAuthentication_Authentication",
+        "userPoolId": "pool",
+        "userName": username,
+        "callerContext": {"clientId": client_id},
+        "request": {
+            "userAttributes": {
+                "email_verified": verified,
+                "cognito:user_status": status,
+            }
+        },
+        "response": {},
+    }
+    if allowed:
+        assert app.trigger.lambda_handler(event, None) is event
+    else:
+        with pytest.raises(ValueError, match="Sign-in unavailable"):
+            app.trigger.lambda_handler(event, None)
+    assert not app.pool.mock_calls and not app.db.mock_calls
+
+
+def test_password_during_pilot_detach(app, monkeypatch):
+    monkeypatch.delenv("OUTLINE_CLIENT_ID", raising=False)
+    event = {
+        "triggerSource": "PreAuthentication_Authentication",
+        "callerContext": {"clientId": "password"},
+    }
+    assert app.trigger.lambda_handler(event, None) is event
+
+
 def post(app, route, data, origin=ORIGIN):
     return app.api.lambda_handler(
         {
@@ -73,6 +135,45 @@ def post(app, route, data, origin=ORIGIN):
             "body": json.dumps(data),
         },
         None,
+    )
+
+
+def test_source_route_uses_configured_origin_without_requiring_email_login(
+    app, monkeypatch
+):
+    monkeypatch.setenv("EMAIL_LOGIN_ENABLED", "false")
+    event = {
+        "rawPath": "/dev/source",
+        "headers": {"origin": ORIGIN},
+        "requestContext": {"http": {"method": "GET", "sourceIp": "192.0.2.1"}},
+    }
+    limiter = app.api.login_rate_limit
+    assert app.api.lambda_handler(event, None) is limiter.source_response.return_value
+    limiter.source_response.assert_called_once_with(event, ORIGIN)
+    limiter.guard.assert_not_called()
+    assert not app.db.mock_calls and not app.pool.mock_calls
+
+
+@pytest.mark.parametrize(
+    "route,operation",
+    [("request", "request"), ("preview", "verify"), ("verify", "verify")],
+)
+@pytest.mark.parametrize("status", [429, 503])
+def test_direct_posts_are_limited_before_validation(
+    app, route, operation, status, capsys
+):
+    event = {
+        "rawPath": "/dev/" + route,
+        "requestContext": {"http": {"method": "POST", "sourceIp": "192.0.2.1"}},
+    }
+    guard = app.api.login_rate_limit.guard
+    guard.return_value = {"statusCode": status, "headers": {"Retry-After": "10"}}
+    assert app.api.lambda_handler(event, None) is guard.return_value
+    guard.assert_called_once_with(event, operation)
+    app.api.time.sleep.assert_not_called()
+    assert capsys.readouterr().out == ""
+    assert (
+        not app.db.mock_calls and not app.pool.mock_calls and not app.worker.mock_calls
     )
 
 
@@ -141,6 +242,8 @@ def test_request_defers_account_checks_and_stores_no_raw_proof(app):
     app.db.update_item.side_effect = conflict()
     app.api.lambda_handler(json.loads(call["Payload"]), None)
     app.ses.send_email.assert_called_once()
+    # Count the HTTP request once, never the worker or its retry.
+    app.api.login_rate_limit.guard.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -289,7 +392,7 @@ def test_verified_user_needs_no_individual_enrollment(app):
     assert values[":sub"] == "another-subject"
 
 
-def test_confirm_page_preview_cannot_consume_link_or_start_auth(app):
+def test_confirm_page_preview_cannot_consume_link_or_start_auth(app, capsys):
     _, link = issue(app)
     app.db.update_item.reset_mock()
     result = post(app, "preview", link)
@@ -301,6 +404,15 @@ def test_confirm_page_preview_cannot_consume_link_or_start_auth(app):
     app.db.get_item.return_value["Item"]["expires_at"] = NOW
     assert post(app, "preview", link)["statusCode"] == 400
     assert not verify(app, link)
+    assert capsys.readouterr().out == ""
+
+
+def test_verification_metric_counts_expired_proof_before_cognito(app, capsys):
+    _, link = issue(app)
+    app.db.get_item.return_value["Item"]["expires_at"] = NOW
+    assert post(app, "dev/verify", link)["statusCode"] == 400
+    app.pool.initiate_auth.assert_not_called()
+    assert json.loads(capsys.readouterr().out) == {"email_verification_success": 0}
 
 
 @pytest.mark.parametrize("proof_index", [0, 1])
@@ -441,7 +553,7 @@ def test_delivery_failure_has_no_sensitive_context_in_traceback(app, caplog):
 
 
 @pytest.mark.parametrize("wrong_attempts", [0, 5])
-def test_otp_through_all_custom_challenges(app, monkeypatch, wrong_attempts):
+def test_otp_through_all_custom_challenges(app, monkeypatch, wrong_attempts, capsys):
     # Use the actual mailed code, including its leading zero, as the API input.
     monkeypatch.setattr(app.api.secrets, "randbelow", lambda _: 1234567)
     otp, link = issue(app, "/emailHistory/run-42")
@@ -510,6 +622,11 @@ def test_otp_through_all_custom_challenges(app, monkeypatch, wrong_attempts):
     }
     assert post(app, "verify", otp)["statusCode"] == 400
     assert post(app, "verify", link)["statusCode"] == 400
+    # Wrong codes, over-limit OTP, successful OTP or link, and both replay attempts.
+    failures = wrong_attempts + 1 if wrong_attempts else 0
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [
+        {"email_verification_success": value} for value in [0] * failures + [1, 0, 0]
+    ]
 
 
 def test_preserve_alias_case_during_lookup_and_normalize_only_address_key(app):
@@ -588,13 +705,14 @@ def test_invalid_verification_has_common_response_and_time_floor(app, account, e
 
 
 @pytest.mark.parametrize("route", ["request", "preview", "verify"])
-def test_unavailable_dependency_does_not_report_a_bad_proof(app, route):
+def test_unavailable_dependency_does_not_report_a_bad_proof(app, route, capsys):
     _, link = issue(app)
     app.db.get_item.side_effect = ClientError(
         {"Error": {"Code": "ThrottlingException", "Message": EMAIL}}, "GetItem"
     )
     data = {"email": EMAIL} if route == "request" else link
     assert post(app, route, data) == app.api.response(503, error="Unavailable")
+    assert capsys.readouterr().out == ""
     if route == "verify":
         app.api.time.sleep.assert_called_once_with(5.0)
     else:

@@ -10,6 +10,8 @@ import time
 import shared
 from botocore.exceptions import ClientError
 
+import login_rate_limit
+
 # Allow for both Cognito calls and normal trigger startup on failed verification.
 VERIFY_FAILURE_FLOOR_SECONDS = 5.0
 
@@ -183,6 +185,11 @@ def redeem(body, preview):
 
 
 def lambda_handler(event, context):
+    method = event.get("requestContext", {}).get("http", {}).get("method")
+    path = event.get("rawPath", "").rsplit("/", 1)[-1]
+    if method == "GET" and path == "source":
+        return login_rate_limit.source_response(event, os.environ["LOGIN_ORIGIN"])
+
     if not shared.enabled():
         return response(503, error="Unavailable")
     if "deliver" in event and "requestContext" not in event:
@@ -193,9 +200,22 @@ def lambda_handler(event, context):
             raise RuntimeError("Email delivery failed") from None
         return
 
+    if method == "POST" and path in ("request", "preview", "verify"):
+        operation = "request" if path == "request" else "verify"
+        limited = login_rate_limit.guard(event, operation)
+        if limited is not None:
+            return limited
+
     started = time.monotonic()
     result = handle_http(event)
-    if event.get("rawPath", "").endswith("/verify") and result["statusCode"] >= 400:
+    if path != "verify":
+        return result
+
+    status = result["statusCode"]
+    if status in (200, 400) and method == "POST":
+        # Include rejections before Cognito. Log only a 0/1 sample, never the proof.
+        print(json.dumps({"email_verification_success": int(status == 200)}))
+    if status >= 400:
         # Pending and ineligible requests skip Cognito. Delay only failures,
         # and subtract work already done so the usual response time is uniform.
         remaining = VERIFY_FAILURE_FLOOR_SECONDS - (time.monotonic() - started)
