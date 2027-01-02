@@ -25,6 +25,7 @@ locals {
   get_campaign_function_name_and_ecr_repo_name              = "${var.environment}-${var.service_underscore}-get_campaign-${random_string.this.result}"
   create_campaign_function_name_and_ecr_repo_name           = "${var.environment}-${var.service_underscore}-create_campaign-${random_string.this.result}"
   update_campaign_function_name_and_ecr_repo_name           = "${var.environment}-${var.service_underscore}-update_campaign-${random_string.this.result}"
+  health_check_function_name_and_ecr_repo_name              = "${var.environment}-${var.service_underscore}-health_check-${random_string.this.result}"
   path_include                                              = ["**"]
   path_exclude                                              = ["**/__pycache__/**"]
   files_include                                             = setunion([for f in local.path_include : fileset(local.source_path, f)]...)
@@ -1016,6 +1017,83 @@ module "update_campaign_docker_image" {
 
   # docker_file_path = "${local.source_path}/path/to/Dockerfile" # set `docker_file_path` If your Dockerfile is not in `source_path`
   source_path = "${local.source_path}/update_campaign/" # Remember to change
+  triggers = {
+    dir_sha = local.dir_sha
+  }
+}
+
+####################################
+####################################
+####################################
+# GET /health
+####################################
+####################################
+####################################
+
+module "health_check_lambda" {
+  source  = "terraform-aws-modules/lambda/aws"
+  version = "7.7.0"
+
+  function_name  = local.health_check_function_name_and_ecr_repo_name
+  description    = "AWS Educate TPET ${var.service_hyphen} in ${var.environment}: GET /health"
+  create_package = false
+  timeout        = 15
+
+  ##################
+  # Container Image
+  ##################
+  package_type  = "Image"
+  architectures = [var.lambda_architecture]
+  image_uri     = module.health_check_docker_image.image_uri
+
+  publish = true # Whether to publish creation/change as new Lambda Function Version.
+
+  environment_variables = {
+    "ENVIRONMENT" = var.environment,
+    "SERVICE"     = var.service_underscore
+  }
+
+  allowed_triggers = {
+    AllowExecutionFromAPIGateway = {
+      service    = "apigateway"
+      source_arn = "${module.api_gateway.api_execution_arn}/*/*"
+    }
+  }
+
+  tags = {
+    "Prewarm" = "true"
+  }
+}
+
+module "health_check_docker_image" {
+  source  = "terraform-aws-modules/lambda/aws//modules/docker-build"
+  version = "7.7.0"
+
+  create_ecr_repo      = true
+  keep_remotely        = true
+  keep_locally         = true
+  use_image_tag        = false
+  image_tag_mutability = "MUTABLE"
+  ecr_repo             = local.health_check_function_name_and_ecr_repo_name
+  ecr_repo_lifecycle_policy = jsonencode({
+    "rules" : [
+      {
+        "rulePriority" : 1,
+        "description" : "Keep only the last 10 images",
+        "selection" : {
+          "tagStatus" : "any",
+          "countType" : "imageCountMoreThan",
+          "countNumber" : 10
+        },
+        "action" : {
+          "type" : "expire"
+        }
+      }
+    ]
+  })
+
+  # docker_file_path = "${local.source_path}/path/to/Dockerfile" # set `docker_file_path` If your Dockerfile is not in `source_path`
+  source_path = "${local.source_path}/health_check/" # Remember to change
   triggers = {
     dir_sha = local.dir_sha
   }

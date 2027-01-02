@@ -11,7 +11,7 @@ different scripting API.
 - Email Service: request chaining, environment mutation, dynamic variables and
   collection sequencing.
 - File Service: multipart HTML upload and a HEAD request for the uploaded file.
-- RSVP Service: nine requests, response-dependent assertions, and Preview
+- RSVP Service: ten requests, response-dependent assertions, and Preview
   participant fixtures.
 - Webhook Service: webhook creation and response checks.
 - Bruno CLI: JSON, JUnit and HTML reports; non-zero exit status on test failure.
@@ -33,7 +33,7 @@ migration changes. It performs the following transformations:
 
 - converts Postman v2.1 collections and preview environments with the official
   `@usebruno/converters` package;
-- retains all 17 requests and their test scripts;
+- retains all 18 requests and their test scripts;
 - writes request filenames in lowercase `snake_case` (for example, `get_me.bru`
   and `send_email_non_rsvp.bru`), while preserving display names and name-based
   request chaining;
@@ -126,6 +126,6 @@ All five collections parse and their scripts pass JavaScript syntax checks.
 Newman remains in the service workflows during the migration, with Bruno
 running afterward as a separate job. Live CI validation of this integration
 requires a service PR or a manual Preview run. RSVP has response-dependent test
-branches, so its 78 declared assertions are not a fixed per-run pass count. Its Preview fixture
+branches, so its 83 declared assertions are not a fixed per-run pass count. Its Preview fixture
 must still exist and the CI AWS identity must be able to read the JWT signing
 secret.
