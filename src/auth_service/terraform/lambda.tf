@@ -192,6 +192,8 @@ module "login_lambda" {
 }
 
 module "login_docker_image" {
+  platform = var.lambda_architecture == "arm64" ? "linux/arm64" : "linux/amd64"
+
   source  = "terraform-aws-modules/lambda/aws//modules/docker-build"
   version = "7.7.0"
 
@@ -597,6 +599,8 @@ module "is_logged_in_lambda" {
 }
 
 module "is_logged_in_docker_image" {
+  platform = var.lambda_architecture == "arm64" ? "linux/arm64" : "linux/amd64"
+
   source  = "terraform-aws-modules/lambda/aws//modules/docker-build"
   version = "7.7.0"
 
