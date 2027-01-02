@@ -7,6 +7,7 @@ import re
 import secrets
 import time
 
+import login_rate_limit
 import shared
 from botocore.exceptions import ClientError
 
@@ -183,6 +184,11 @@ def redeem(body, preview):
 
 
 def lambda_handler(event, context):
+    method = event.get("requestContext", {}).get("http", {}).get("method")
+    path = event.get("rawPath", "").rsplit("/", 1)[-1]
+    if method == "GET" and path == "source":
+        return login_rate_limit.source_response(event, os.environ["LOGIN_ORIGIN"])
+
     if not shared.enabled():
         return response(503, error="Unavailable")
     if "deliver" in event and "requestContext" not in event:
@@ -193,16 +199,19 @@ def lambda_handler(event, context):
             raise RuntimeError("Email delivery failed") from None
         return
 
+    if method == "POST" and path in ("request", "preview", "verify"):
+        operation = "request" if path == "request" else "verify"
+        limited = login_rate_limit.guard(event, operation)
+        if limited is not None:
+            return limited
+
     started = time.monotonic()
     result = handle_http(event)
-    if not event.get("rawPath", "").endswith("/verify"):
+    if path != "verify":
         return result
 
     status = result["statusCode"]
-    if (
-        status in (200, 400)
-        and event.get("requestContext", {}).get("http", {}).get("method") == "POST"
-    ):
+    if status in (200, 400) and method == "POST":
         # Include rejections before Cognito. Log only a 0/1 sample, never the proof.
         print(json.dumps({"email_verification_success": int(status == 200)}))
     if status >= 400:

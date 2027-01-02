@@ -18,12 +18,13 @@ NOW = 12345678
 
 @pytest.fixture()
 def app(monkeypatch):
-    monkeypatch.syspath_prepend(
-        str(Path(__file__).resolve().parents[2] / "src/email_login")
-    )
+    src = Path(__file__).resolve().parents[2] / "src"
+    monkeypatch.syspath_prepend(str(src))
+    monkeypatch.syspath_prepend(str(src / "email_login"))
     shared = importlib.import_module("shared")
     api = importlib.import_module("api")
     trigger = importlib.import_module("trigger")
+    monkeypatch.setattr(api, "login_rate_limit", Mock(guard=Mock(return_value=None)))
     for key, value in {
         "POOL_ID": "pool",
         "CLIENT_ID": "email",
@@ -137,6 +138,45 @@ def post(app, route, data, origin=ORIGIN):
     )
 
 
+def test_source_route_uses_configured_origin_without_requiring_email_login(
+    app, monkeypatch
+):
+    monkeypatch.setenv("EMAIL_LOGIN_ENABLED", "false")
+    event = {
+        "rawPath": "/dev/source",
+        "headers": {"origin": ORIGIN},
+        "requestContext": {"http": {"method": "GET", "sourceIp": "192.0.2.1"}},
+    }
+    limiter = app.api.login_rate_limit
+    assert app.api.lambda_handler(event, None) is limiter.source_response.return_value
+    limiter.source_response.assert_called_once_with(event, ORIGIN)
+    limiter.guard.assert_not_called()
+    assert not app.db.mock_calls and not app.pool.mock_calls
+
+
+@pytest.mark.parametrize(
+    "route,operation",
+    [("request", "request"), ("preview", "verify"), ("verify", "verify")],
+)
+@pytest.mark.parametrize("status", [429, 503])
+def test_direct_posts_are_limited_before_validation(
+    app, route, operation, status, capsys
+):
+    event = {
+        "rawPath": "/dev/" + route,
+        "requestContext": {"http": {"method": "POST", "sourceIp": "192.0.2.1"}},
+    }
+    guard = app.api.login_rate_limit.guard
+    guard.return_value = {"statusCode": status, "headers": {"Retry-After": "10"}}
+    assert app.api.lambda_handler(event, None) is guard.return_value
+    guard.assert_called_once_with(event, operation)
+    app.api.time.sleep.assert_not_called()
+    assert capsys.readouterr().out == ""
+    assert (
+        not app.db.mock_calls and not app.pool.mock_calls and not app.worker.mock_calls
+    )
+
+
 def challenge(app, source, client_id="email", **request):
     return app.trigger.lambda_handler(
         {
@@ -202,6 +242,8 @@ def test_request_defers_account_checks_and_stores_no_raw_proof(app):
     app.db.update_item.side_effect = conflict()
     app.api.lambda_handler(json.loads(call["Payload"]), None)
     app.ses.send_email.assert_called_once()
+    # Count the HTTP request once, never the worker or its retry.
+    app.api.login_rate_limit.guard.assert_called_once()
 
 
 @pytest.mark.parametrize(

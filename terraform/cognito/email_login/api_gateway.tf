@@ -19,6 +19,12 @@ resource "aws_apigatewayv2_route" "email" {
   target    = "integrations/${aws_apigatewayv2_integration.email.id}"
 }
 
+resource "aws_apigatewayv2_route" "source" {
+  api_id    = aws_apigatewayv2_api.email.id
+  route_key = "GET /source"
+  target    = "integrations/${aws_apigatewayv2_integration.email.id}"
+}
+
 resource "aws_apigatewayv2_stage" "dev" {
   api_id      = aws_apigatewayv2_api.email.id
   name        = "dev"
@@ -26,6 +32,11 @@ resource "aws_apigatewayv2_stage" "dev" {
   default_route_settings {
     throttling_burst_limit = 5
     throttling_rate_limit  = 2
+  }
+  route_settings {
+    route_key              = aws_apigatewayv2_route.source.route_key
+    throttling_burst_limit = 10
+    throttling_rate_limit  = 10
   }
   tags = local.tags
 }
@@ -35,6 +46,13 @@ resource "aws_lambda_permission" "gateway" {
   function_name = aws_lambda_function.login["api"].function_name
   principal     = "apigateway.amazonaws.com"
   source_arn    = "${aws_apigatewayv2_api.email.execution_arn}/dev/POST/*"
+}
+
+resource "aws_lambda_permission" "source" {
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.login["api"].function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_apigatewayv2_api.email.execution_arn}/dev/GET/source"
 }
 
 output "api_url" {

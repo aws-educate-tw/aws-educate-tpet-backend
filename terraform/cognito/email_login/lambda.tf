@@ -1,4 +1,7 @@
 locals {
+  # The auth service owns the dev counter table. Keep it separate from OTP data.
+  rate_table = "login_rate_limit"
+  rate_key   = "/tpet/dev/login-rate-limit/key"
   functions = {
     api     = { timeout = 28, memory = 256 }
     trigger = { timeout = 5, memory = 512 }
@@ -19,9 +22,11 @@ resource "aws_lambda_function" "login" {
   memory_size      = each.value.memory
   environment {
     variables = merge(local.environment, each.key == "api" ? {
-      LOGIN_ORIGIN = var.origin
-      SENDER       = local.sender
-      SES_REGION   = "ap-northeast-1"
+      LOGIN_ORIGIN     = var.origin
+      LOGIN_RATE_TABLE = local.rate_table
+      LOGIN_RATE_KEY   = local.rate_key
+      SENDER           = local.sender
+      SES_REGION       = "ap-northeast-1"
       } : {}, each.key == "trigger" && var.outline_client_id != "" ? {
       OUTLINE_CLIENT_ID = var.outline_client_id
       } : {}, each.key == "trigger" && contains(keys(var.managed_clients), "web") ? {

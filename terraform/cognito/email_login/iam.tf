@@ -42,6 +42,16 @@ resource "aws_iam_role_policy" "login" {
       ], each.key == "api" ? [
       {
         Effect   = "Allow"
+        Action   = "dynamodb:UpdateItem"
+        Resource = "arn:aws:dynamodb:us-east-1:${local.account}:table/${local.rate_table}"
+      },
+      {
+        Effect   = "Allow"
+        Action   = "ssm:GetParameter"
+        Resource = "arn:aws:ssm:us-east-1:${local.account}:parameter${local.rate_key}"
+      },
+      {
+        Effect   = "Allow"
         Action   = "lambda:InvokeFunction"
         Resource = "arn:aws:lambda:us-east-1:${local.account}:function:${local.name}-api"
       }
