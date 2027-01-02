@@ -6,7 +6,7 @@ After the Preview API is ready, the pull request workflow runs Newman followed b
 
 ## Email open tracking (SCRUM-145)
 
-An open means the SES tracking image was requested. Image blocking can hide real opens and mail clients can preload images. The send history reports the earliest observed open for each attempt. The absence of a signal leaves readership unknown.
+An open means the SES tracking image was requested. Image blocking can hide real opens and mail clients can preload images. The send history reports the first and most recent image requests and the count of distinct open notifications per attempt. The absence of a signal leaves readership unknown.
 
 ### Rollout and pause
 
@@ -24,6 +24,19 @@ Before each tracked send, the worker stores a random attempt ID and supplies it 
 If a confirmed SES result cannot be saved, the worker queues only the result for another database write. Replaying that record never invokes SES. A reservation keyed to the original queue message prevents a second tracked send on redelivery. A deliberate resend gets a new reservation. If the SES result is uncertain, the attempt stays pending until a matching notification arrives. If both storage and the queue handoff fail, inspect the dead-letter queue and reconcile the original attempt before considering a resend.
 
 Only the run owner can retrieve tracked history. After 60 days, an accepted attempt without an open shows as ended. At expiration, history hides the timestamps immediately. The daily job deletes the attempt and its events and leaves an expiration marker.
+
+### History API
+
+For the owner of a tracked run, `open_summary` reports `opened_count`, `delivered_count`
+and `unique_open_rate` (a fraction, null without deliveries). Each retained send with
+a Delivery counts once. Only those with an Open also count in the numerator.
+A later bounce does not erase a delivery. The summary covers the entire run,
+regardless of filters and pagination. Untracked runs return a null summary.
+
+Each `open_tracking` entry has an `OpenTrackingStatus`, `first_opened_at`,
+`last_opened_at` and `open_count`. Opens before delivery appear immediately.
+Each attempt expires separately after 90 days in Preview. Expired records
+contribute no counts or timestamps. Distinct SNS notification IDs count separately.
 
 ### Local checks
 

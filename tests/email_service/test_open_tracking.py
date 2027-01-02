@@ -120,6 +120,13 @@ def history(load_handler):
     handler.ensure_db_ready = Mock()
     repo = handler.EmailRepository()
     repo.tracking_owner = Mock(return_value={"sender_id": "owner"})
+    repo.open_summary = Mock(
+        return_value={
+            "delivered_count": 96,
+            "opened_count": 48,
+            "unique_open_rate": 0.5,
+        }
+    )
     repo.count_emails = Mock(return_value=1)
     repo.list_emails = Mock(return_value=[{"open_tracking": [{"status": "NO_SIGNAL"}]}])
     handler.EmailRepository = Mock(return_value=repo)
@@ -140,9 +147,14 @@ def test_history_checks_sender_before_query(history, identity, code):
     assert result["statusCode"] == code
     if code == 200:
         assert repo.list_emails.call_args.kwargs["include_tracking"]
+        repo.open_summary.assert_called_once_with("test")
+        assert (
+            json.loads(result["body"])["open_summary"] == repo.open_summary.return_value
+        )
     else:
         repo.list_emails.assert_not_called()
         repo.count_emails.assert_not_called()
+        repo.open_summary.assert_not_called()
 
 
 def test_missing_identity_and_legacy_run(history):
@@ -152,6 +164,7 @@ def test_missing_identity_and_legacy_run(history):
     repo.tracking_owner.return_value = None
     assert handler.lambda_handler(event, Mock())["statusCode"] == 200
     assert not repo.list_emails.call_args.kwargs["include_tracking"]
+    repo.open_summary.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -245,7 +258,13 @@ def test_absent_events_do_not_infer_tracking(load_handler, status, expired, expe
         {"run_id": "test", "offset": 500, "limit": 323}, include_tracking=True
     )
     assert rows[0]["open_tracking"] == [
-        {"status": expected, "attempted_at": None, "first_opened_at": None}
+        {
+            "status": expected,
+            "attempted_at": None,
+            "first_opened_at": None,
+            "last_opened_at": None,
+            "open_count": None,
+        }
     ]
     sql, params = repo._execute.call_args.args
     assert "AND offset" not in sql
@@ -302,3 +321,23 @@ def test_preview_requires_own_mailbox(
     handler.send_message_to_queue.assert_not_called()
     assert submit(body) == code
     assert handler.send_message_to_queue.call_count == int(code == 202)
+
+
+@pytest.mark.parametrize(
+    "delivered, opened, rate", [(0, 0, None), (1, 0, 0), (96, 48, 0.5), (3, 3, 1)]
+)
+def test_rate(load_handler, delivered, opened, rate):
+    repo = load_handler("list_emails").EmailRepository()
+    repo._execute = Mock(
+        return_value=[{"opened_count": opened, "delivered_count": delivered}]
+    )
+    assert repo.open_summary("run")["unique_open_rate"] == rate
+
+
+def test_filters_do_not_restrict_summary(history):
+    handler, repo, event = history
+    handler.AuthService.return_value.get_me.return_value = {"user_id": "owner"}
+    event["queryStringParameters"] = {"limit": "10", "page": "2", "status": "FAILED"}
+    response = handler.lambda_handler(event, Mock())
+    assert json.loads(response["body"])["open_summary"]["delivered_count"] == 96
+    repo.open_summary.assert_called_once_with("test")

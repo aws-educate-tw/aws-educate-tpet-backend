@@ -1,7 +1,8 @@
 import json
 import logging
 import os
-from decimal import Decimal  # Added import
+from decimal import Decimal
+from enum import StrEnum
 
 import boto3
 import time_util
@@ -15,6 +16,45 @@ TIMESTAMP_COLUMNS = {"created_at", "sent_at", "updated_at"}
 DATABASE_NAME = os.environ["DATABASE_NAME"]
 RDS_CLUSTER_ARN = os.environ["RDS_CLUSTER_ARN"]
 RDS_CLUSTER_MASTER_USER_SECRET_ARN = os.environ["RDS_CLUSTER_MASTER_USER_SECRET_ARN"]
+
+
+class OpenTrackingStatus(StrEnum):
+    DETECTED = "DETECTED"
+    NO_SIGNAL = "NO_SIGNAL"
+    NOT_TRACKED = "NOT_TRACKED"
+    ENDED = "ENDED"
+    FAILED = "FAILED"
+    PENDING = "PENDING"
+    EXPIRED = "EXPIRED"
+
+
+def empty_attempt(status: OpenTrackingStatus):
+    return {
+        "status": status,
+        "attempted_at": None,
+        "first_opened_at": None,
+        "last_opened_at": None,
+        "open_count": None,
+    }
+
+
+# One row per actual send, independent of recipient filters and pagination.
+OPEN_SUMMARY = """
+    WITH attempts AS (
+        SELECT a.tracking_id,
+            bool_or(v.event_type = 'email.delivery') AS delivered,
+            bool_or(v.event_type = 'email.open') AS opened
+        FROM emails e
+        JOIN email_send_attempts a USING (email_id)
+        JOIN email_tracking_events v USING (tracking_id)
+        WHERE e.run_id = :run_id AND a.expires_at > now()
+          AND a.state = 'ACCEPTED'
+        GROUP BY a.tracking_id
+    )
+    SELECT count(*) AS delivered_count,
+           count(*) FILTER (WHERE opened) AS opened_count
+    FROM attempts WHERE delivered
+"""
 
 
 # Custom JSON encoder to handle Decimal types
@@ -111,6 +151,18 @@ class EmailRepository:
         )
         return rows[0] if rows else None
 
+    def open_summary(self, run_id):
+        counts = self._execute(
+            OPEN_SUMMARY, [self._create_param("run_id", run_id)], fetch=True
+        )[0]
+        delivered = counts["delivered_count"]
+        return {
+            **counts,
+            "unique_open_rate": counts["opened_count"] / delivered
+            if delivered
+            else None,
+        }
+
     def list_emails(self, filter_criteria_dict, *, include_tracking=False):
         """Get email list"""
         # Build base SQL
@@ -143,20 +195,25 @@ class EmailRepository:
                 SELECT page.*, (
                     SELECT json_agg(json_build_object(
                         'status', CASE
-                            WHEN a.expires_at <= now() THEN 'EXPIRED'
-                            WHEN first_open.at IS NOT NULL THEN 'DETECTED'
-                            WHEN a.state = 'FAILED' THEN 'FAILED'
-                            WHEN a.state = 'PENDING' THEN 'PENDING'
-                            WHEN a.attempted_at + interval '60 days' <= now() THEN 'ENDED'
-                            ELSE 'NO_SIGNAL' END,
+                            WHEN a.expires_at <= now() THEN '{OpenTrackingStatus.EXPIRED}'
+                            WHEN opens.first_at IS NOT NULL THEN '{OpenTrackingStatus.DETECTED}'
+                            WHEN a.state = 'FAILED' THEN '{OpenTrackingStatus.FAILED}'
+                            WHEN a.state = 'PENDING' THEN '{OpenTrackingStatus.PENDING}'
+                            WHEN a.attempted_at + interval '60 days' <= now() THEN '{OpenTrackingStatus.ENDED}'
+                            ELSE '{OpenTrackingStatus.NO_SIGNAL}' END,
                         'attempted_at', CASE WHEN a.expires_at > now() THEN a.attempted_at END,
-                        'first_opened_at', CASE WHEN a.expires_at > now() THEN first_open.at END
+                        'first_opened_at', CASE WHEN a.expires_at > now() THEN opens.first_at END,
+                        'last_opened_at', CASE WHEN a.expires_at > now() THEN opens.last_at END,
+                        'open_count', CASE WHEN a.expires_at > now() AND a.state = 'ACCEPTED'
+                                           THEN opens.total END
                     ) ORDER BY a.attempted_at, a.tracking_id)
                     FROM email_send_attempts a
                     CROSS JOIN LATERAL (
-                        SELECT min(occurred_at) AS at FROM email_tracking_events
+                        SELECT min(occurred_at) AS first_at, max(occurred_at) AS last_at,
+                               count(*) AS total
+                        FROM email_tracking_events
                         WHERE tracking_id = a.tracking_id AND event_type = 'email.open'
-                    ) first_open
+                    ) opens
                     WHERE a.email_id = page.email_id
                 ) AS open_tracking
                 FROM ({sql_string}) page
@@ -167,21 +224,12 @@ class EmailRepository:
             expired = email.pop("tracking_expired", False)
             attempts = email.get("open_tracking") or []
             if expired and include_tracking:
-                attempts.insert(
-                    0,
-                    {
-                        "status": "EXPIRED",
-                        "attempted_at": None,
-                        "first_opened_at": None,
-                    },
-                )
+                attempts.insert(0, empty_attempt(OpenTrackingStatus.EXPIRED))
             if not attempts:
-                state = "NOT_TRACKED"
+                state = OpenTrackingStatus.NOT_TRACKED
                 if include_tracking and email["status"] in {"FAILED", "PENDING"}:
-                    state = email["status"]
-                attempts = [
-                    {"status": state, "attempted_at": None, "first_opened_at": None}
-                ]
+                    state = OpenTrackingStatus(email["status"])
+                attempts = [empty_attempt(state)]
             email["open_tracking"] = attempts
         return emails
 

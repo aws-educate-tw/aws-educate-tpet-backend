@@ -54,6 +54,11 @@ def handler_queries(monkeypatch):
             repo._execute = Mock(return_value=[])
             if folder == "list_emails":
                 repo.list_emails({"run_id": RUN, "limit": 100}, include_tracking=True)
+                summary = (
+                    "SELECT row_to_json(s) FROM ("
+                    + module.OPEN_SUMMARY.replace(":run_id", f"'{RUN}'")
+                    + ") s;"
+                )
                 history = (
                     repo._execute.call_args.args[0]
                     .replace(":run_id", f"'{RUN}'")
@@ -64,11 +69,18 @@ def handler_queries(monkeypatch):
                 reserve = module.START_SEND_ATTEMPT
                 finished = module.FINISH_SEND_ATTEMPT
         consumer = runpy.run_path(str(SERVICE / "email_tracking/lambda_function.py"))
-        return history, reserve, finished, consumer["RECORD_EVENT"], consumer["EXPIRE"]
+        return (
+            summary,
+            history,
+            reserve,
+            finished,
+            consumer["RECORD_EVENT"],
+            consumer["EXPIRE"],
+        )
 
 
 def test_tracking_lifecycle(monkeypatch, tmp_path):
-    history, reserve, finished, record, expire = handler_queries(monkeypatch)
+    summary, history, reserve, finished, record, expire = handler_queries(monkeypatch)
     events = [(i, "delivery" if i <= 96 else "bounce", 0) for i in range(1, 101)]
     events.extend((i, "open", 1) for i in range(1, 49))
     events.extend((i, "open", 2) for i in range(1, 25))
@@ -106,7 +118,10 @@ def test_tracking_lifecycle(monkeypatch, tmp_path):
             .replace(":occurred_at", f"'2027-01-01T12:0{minute}:00Z'")
             + ";"
         )
+    # An open arriving before delivery is visible but still outside the rate.
+    sql.extend([inputs[100], summary])
     sql.extend(reversed(inputs + inputs[-10:]))
+    sql.append(summary)
     sql.append(finish(2))
     sql.extend(
         [
@@ -162,6 +177,29 @@ def test_tracking_lifecycle(monkeypatch, tmp_path):
             """,
         ]
     )
+
+    # A third open replayed twice, repeated delivery and a subsequent bounce
+    # must not inflate the numerator or denominator. Attempt 1 has expired.
+    def extra(event_id, kind):
+        return (
+            record.replace(":event_id", f"'{event_id:032x}'")
+            .replace(":tracking_id", f"'{2:032x}'")
+            .replace(":ses_message_id", "'ses-2'")
+            .replace(":event_type", f"'email.{kind}'")
+            .replace(":occurred_at", "'2027-01-01T12:03:00Z'")
+            + ";"
+        )
+
+    sql.extend(
+        [
+            extra(900, "open"),
+            extra(900, "open"),
+            extra(901, "delivery"),
+            extra(902, "bounce"),
+            f"SELECT open_tracking FROM ({history}) h WHERE email_id='{2:032x}';",
+            summary,
+        ]
+    )
     result = subprocess.run(
         [
             "docker",
@@ -183,7 +221,16 @@ def test_tracking_lifecycle(monkeypatch, tmp_path):
     )
     assert result.returncode == 0, result.stderr
     output = list(map(json.loads, result.stdout.splitlines()))
+    assert output[0] == {"delivered_count": 0, "opened_count": 0}
+    assert output[1] == {"delivered_count": 96, "opened_count": 48}
+    assert output[-1] == {"delivered_count": 95, "opened_count": 47}
+    third = output[-2][0]
+    assert third["first_opened_at"] == "2027-01-01T12:01:00+00:00"
+    assert third["last_opened_at"] == "2027-01-01T12:03:00+00:00"
+    assert third["open_count"] == 3
+    output = output[2:-2]
     run, rows, *metrics, ended, expired, remaining = output[:-3]
+    assert sum(row[0]["open_count"] for row in rows) == 72
     assert output[-3:] == [1, 0, ["FAILED", 0, 1, "FAILED", "FAILED", None]]
     assert run == ["SENT", 100, 0]
     assert len(rows) == 100
@@ -203,6 +250,8 @@ def test_tracking_lifecycle(monkeypatch, tmp_path):
     assert expired[0] == {
         "status": "EXPIRED",
         "first_opened_at": None,
+        "last_opened_at": None,
+        "open_count": None,
         "attempted_at": None,
     }
     assert remaining == [169, 1]

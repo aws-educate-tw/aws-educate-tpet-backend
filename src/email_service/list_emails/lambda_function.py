@@ -165,6 +165,7 @@ def lambda_handler(event: dict[str, any], context: object) -> dict[str, any]:
                     "body": json.dumps({"message": "Access denied"}),
                 }
 
+        summary = email_repo.open_summary(run_id) if owner is not None else None
         filter_criteria = {
             "run_id": run_id,  # run_id is now mandatory
             "page": page,
@@ -326,6 +327,7 @@ def lambda_handler(event: dict[str, any], context: object) -> dict[str, any]:
 
     result = {
         "data": processed_emails,
+        "open_summary": summary,
         "pagination": {
             "page": page,
             "limit": limit,
