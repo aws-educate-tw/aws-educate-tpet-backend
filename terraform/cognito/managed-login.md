@@ -6,6 +6,29 @@ challenge client. The lab uses Cognito's native email code and passkey options.
 The two email flows are independent. Passkeys belong to this exact dev login
 hostname and will not work on a production hostname.
 
+## Mobile trial on the existing Netlify PR #139
+
+Only the exact alias in `email_login.tf` is eligible. Its public code client
+uses the same managed login domain, registration page and pre-authentication
+checks. It has no secret, localhost or wildcard callbacks. The fixed dev
+website and Outline retain their existing clients. No user pool, SES or DNS
+change is part of this trial. For email use the custom TPET option in Tokyo.
+
+Review each saved dev plan before applying. With independent native email
+setup pending, scope changes to the preview client, the existing email
+trigger, the preview branding and finally the email API. Apply the guard
+before exposing the new client. Deploy the auth logging correction and pin
+only the public email and preview IDs alongside the original password ID in
+the dev authorizer. Check the password baseline again. Verify the reviewed
+frontend alias before switching the email API's single origin. Confirm
+both callbacks, logout, delivery and protected access from the same site.
+
+To retire the trial, turn off the preview build exception, remove the
+preview ID from the dev authorizer and restore the approved email origin.
+Review the removal of just the preview branding and client, and verify the
+trigger no longer references the client. Keep the password client and
+the rest of the pool unchanged. Full pool plans still require regional SES.
+
 ## Native email delivery
 
 The existing dev pilot already has three factors configured. Do not replay

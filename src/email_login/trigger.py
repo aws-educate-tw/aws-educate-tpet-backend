@@ -81,6 +81,7 @@ def check_managed_login(event):
     if event["callerContext"]["clientId"] not in (
         os.getenv("OUTLINE_CLIENT_ID"),
         os.getenv("WEB_CLIENT_ID"),
+        os.getenv("PREVIEW_CLIENT_ID"),
     ):
         return event
     if event["request"].get("userNotFound"):

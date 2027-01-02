@@ -23,12 +23,13 @@ data "aws_cognito_user_pool_clients" "dev" {
       error_message = "Additional TPET clients are restricted to the dev pool in us-east-1."
     }
     postcondition {
-      condition = alltrue([
-        for name, id in {
-          dev-tpet-email-login = var.dev_email_login_client_id
-          dev-tpet-web-shared  = var.dev_site_login_client_id
-        } : id == "" || lookup(zipmap(self.client_ids, self.client_names), id, "") == name
-      ])
+      condition = (
+        (var.dev_email_login_client_id == "" || lookup(zipmap(self.client_ids, self.client_names), var.dev_email_login_client_id, "") == "dev-tpet-email-login") &&
+        (var.dev_site_login_client_id == "" || contains(
+          ["dev-tpet-web-shared", "dev-tpet-web-preview-139"],
+          lookup(zipmap(self.client_ids, self.client_names), var.dev_site_login_client_id, "")
+        ))
+      )
       error_message = "Each pinned ID must match its intended TPET dev client."
     }
   }
@@ -123,6 +124,8 @@ module "lambda_authorizer_lambda" {
 }
 
 module "lambda_authorizer_docker_image" {
+  platform = var.lambda_architecture == "arm64" ? "linux/arm64" : "linux/amd64"
+
   source  = "terraform-aws-modules/lambda/aws//modules/docker-build"
   version = "7.7.0"
 

@@ -9,4 +9,4 @@ domain_name        = "aws-educate.tw"
 dev_managed_login   = "active"
 dev_web_login_check = true
 email_login_enabled = true
-email_login_origin  = "https://tpet-dev.aws-educate.tw"
+email_login_origin  = "https://deploy-preview-139--tpet-dev-aws-educate.netlify.app"

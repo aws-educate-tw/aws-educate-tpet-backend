@@ -78,6 +78,11 @@ def app(monkeypatch):
         ("web", "human", "true", "UNCONFIRMED", "robot", False),
         ("web", "human", "false", "CONFIRMED", "robot", False),
         ("web", "human", "true", "CONFIRMED", "", False),
+        ("preview", "human", "true", "CONFIRMED", "robot", True),
+        ("preview", "Robot", "true", "CONFIRMED", "robot", False),
+        ("preview", "human", "true", "UNCONFIRMED", "robot", False),
+        ("preview", "human", "false", "CONFIRMED", "robot", False),
+        ("preview", "human", "true", "CONFIRMED", "", False),
         ("password", "Robot", "false", "FORCE_CHANGE_PASSWORD", "", True),
         ("email", "human", "true", "CONFIRMED", "", True),
     ],
@@ -87,6 +92,7 @@ def test_pre_auth_scope(
 ):
     monkeypatch.setenv("OUTLINE_CLIENT_ID", "outline")
     monkeypatch.setenv("WEB_CLIENT_ID", "web")
+    monkeypatch.setenv("PREVIEW_CLIENT_ID", "preview")
     monkeypatch.setenv("SERVICE_ACCOUNTS", registry)
     monkeypatch.setenv("EMAIL_LOGIN_ENABLED", "false")
     event = {

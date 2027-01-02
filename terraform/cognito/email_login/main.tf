@@ -1,6 +1,7 @@
 variable "pool_id" { type = string }
 variable "origin" { type = string }
 variable "enabled" { type = bool }
+variable "preview_client_id" { type = string }
 variable "web_client_id" {
   type     = string
   nullable = false

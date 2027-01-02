@@ -26,6 +26,8 @@ resource "aws_lambda_function" "login" {
       OUTLINE_CLIENT_ID = var.outline_client_id
       } : {}, each.key == "trigger" && var.web_client_id != "" ? {
       WEB_CLIENT_ID = var.web_client_id
+      } : {}, each.key == "trigger" && var.preview_client_id != "" ? {
+      PREVIEW_CLIENT_ID = var.preview_client_id
     } : {})
   }
   tags       = local.tags
