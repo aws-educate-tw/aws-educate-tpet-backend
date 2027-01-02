@@ -135,6 +135,15 @@ jobs:
       - name: Install Newman
         run: npm install -g newman newman-reporter-htmlextra
 
+      # Get Campaign reads from the email service, whose Aurora cluster auto-pauses when idle
+      - name: Wake Up Aurora Serverless (Email Service Health Check)
+        run: |
+          chmod +x ./scripts/wait_for_aurora_serverless.sh
+          ./scripts/wait_for_aurora_serverless.sh \
+            "https://preview-email-service-internal-api-tpet.aws-educate.tw/preview/email-service/health" \
+            30 \
+            10
+
       - name: Wait for API Gateway Deployment
         id: api-ready
         run: |
