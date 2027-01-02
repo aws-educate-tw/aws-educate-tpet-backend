@@ -4,12 +4,14 @@ on:
   pull_request:
     paths:
       - src/auth_service/**
+      - src/login_rate_limit.py
   push:
     branches:
       - main
       - dev
     paths:
       - src/auth_service/**
+      - src/login_rate_limit.py
 
 env:
   TF_LOG: INFO

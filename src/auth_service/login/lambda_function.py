@@ -6,6 +6,7 @@ import boto3
 from botocore.exceptions import ClientError
 
 from email_service import EmailService
+from login_rate_limit import guard
 
 # Initialize logger
 logger = logging.getLogger()
@@ -27,6 +28,29 @@ ALLOWED_ORIGINS = [
 email_service = EmailService()
 
 
+def is_service_refresh(event):
+    # The scheduled refresh Lambda invokes this function directly with IAM.
+    # Gateway requests always have additional routing and identity metadata.
+    return (
+        event.keys() == {"headers", "httpMethod", "body", "requestContext"}
+        and event["httpMethod"] == "POST"
+        and event["headers"] == {"Content-Type": "application/json"}
+        and event["requestContext"] == {"http": {"method": "POST"}}
+    )
+
+
+def login_failure(origin, message):
+    return {
+        "statusCode": 400,
+        "headers": {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+        },
+        "body": json.dumps({"message": message}),
+    }
+
+
 def lambda_handler(event, context):
     """
     AWS Lambda handler function to authenticate a user with Cognito.
@@ -43,8 +67,6 @@ def lambda_handler(event, context):
         logger.info("Received a prewarm request. Skipping business logic.")
         return {"statusCode": 200, "body": "Successfully warmed up"}
     try:
-        logger.info("Event: %s", event)
-
         # Get the origin of the request
         origin = event["headers"].get("origin")
 
@@ -61,12 +83,42 @@ def lambda_handler(event, context):
                 "body": "",
             }
 
-        # Check if the body exists
-        if event.get("body") is None:
-            raise ValueError("Request body is missing")
+        # Only the dev web form supplies a signed source in the JSON envelope.
+        # An invalid body must still consume the connecting peer's quota.
+        if ENVIRONMENT == "dev":
+            try:
+                body = json.loads(event.get("body") or "{}")
+            except (json.JSONDecodeError, RecursionError):
+                body = None
+        else:
+            if event.get("body") is None:
+                raise ValueError("Request body is missing")
+            body = json.loads(event["body"])
 
-        # Parse the request body
-        body = json.loads(event["body"])
+        if ENVIRONMENT == "dev" and not is_service_refresh(event):
+            source = body.get("login_source") if isinstance(body, dict) else None
+            if isinstance(source, str):
+                event = {
+                    **event,
+                    "headers": {**event["headers"], "x-tpet-source": source},
+                }
+            limited = guard(event, "password")
+            if limited is not None:
+                if origin:
+                    limited["headers"].update(
+                        {
+                            "Access-Control-Allow-Origin": origin,
+                            "Access-Control-Allow-Credentials": "true",
+                        }
+                    )
+                return limited
+
+        if ENVIRONMENT == "dev" and (
+            not isinstance(body, dict)
+            or not isinstance(body.get("account"), str)
+            or not isinstance(body.get("password"), str)
+        ):
+            return login_failure(origin, "Invalid sign-in request.")
 
         # Initiate authentication with Cognito
         response = client.initiate_auth(
@@ -74,8 +126,6 @@ def lambda_handler(event, context):
             AuthFlow="USER_PASSWORD_AUTH",
             AuthParameters={"USERNAME": body["account"], "PASSWORD": body["password"]},
         )
-
-        logger.info("Cognito auth response: %s", response)
 
         # Check if a new password is required
         if response.get("ChallengeName") == "NEW_PASSWORD_REQUIRED":
@@ -95,6 +145,12 @@ def lambda_handler(event, context):
                     }
                 ),
             }
+
+        # Only managed login can finish MFA on the dev website.
+        if ENVIRONMENT == "dev" and response.get("ChallengeName"):
+            return login_failure(
+                origin, "Additional verification required. Use Continue with TPET."
+            )
 
         # Extract access token from the response
         access_token = response["AuthenticationResult"]["AccessToken"]
@@ -133,38 +189,18 @@ def lambda_handler(event, context):
             ),
         }
     except ClientError as e:
-        # Handle Cognito client errors
-        logger.error("Cognito client error: %s", e)
-        return {
-            "statusCode": 400,
-            "headers": {
-                "Content-Type": "application/json",
-                "Access-Control-Allow-Origin": origin,
-                "Access-Control-Allow-Credentials": "true",
-            },
-            "body": json.dumps({"message": e.response["Error"]["Message"]}),
-        }
-    except json.JSONDecodeError as e:
-        # Handle JSON decoding errors
-        logger.error("JSON decode error: %s", e)
-        return {
-            "statusCode": 400,
-            "headers": {
-                "Content-Type": "application/json",
-                "Access-Control-Allow-Origin": origin,
-                "Access-Control-Allow-Credentials": "true",
-            },
-            "body": json.dumps({"message": "Invalid JSON format in request body"}),
-        }
+        logger.error("Cognito sign-in failed")
+        if ENVIRONMENT != "dev":
+            return login_failure(origin, e.response["Error"]["Message"])
+        # The password form uses this exact message to show its reset step.
+        if e.response.get("Error", {}).get("Code") == "PasswordResetRequiredException":
+            return login_failure(origin, "Password reset required for the user")
+        return login_failure(origin, "The username or password is incorrect.")
+    except json.JSONDecodeError:
+        logger.error("Invalid sign-in request format")
+        return login_failure(origin, "Invalid JSON format in request body")
     except ValueError as e:
-        # Handle missing body error
-        logger.error("ValueError: %s", e)
-        return {
-            "statusCode": 400,
-            "headers": {
-                "Content-Type": "application/json",
-                "Access-Control-Allow-Origin": origin,
-                "Access-Control-Allow-Credentials": "true",
-            },
-            "body": json.dumps({"message": str(e)}),
-        }
+        logger.error("Invalid sign-in request")
+        return login_failure(
+            origin, "Invalid sign-in request." if ENVIRONMENT == "dev" else str(e)
+        )
