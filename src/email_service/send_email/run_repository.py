@@ -137,19 +137,23 @@ class RunRepository:
             logger.error("Error getting run by ID: %s", e)
             return None
 
-    def get_run_files(self, run_id: str) -> dict | None:
+    def get_run_files(self, run_id: str, tracking_id: str) -> dict | None:
         """
         Retrieve the template and attachment file info stored on a run by upsert_run.
 
         :param run_id: The ID of the run
-        :return: Files and the run's saved tracking settings, or None if not found
+        :param tracking_id: Stable ID for this specific SQS message
+        :return: Files, tracking settings and any prior attempt, or None if not found
         """
         sql = """
-            SELECT template_file, attachment_files, run_type, track_opens
+            SELECT template_file, attachment_files, run_type, track_opens,
+                sender->>'email' AS tracking_mailbox,
+                (SELECT state FROM email_send_attempts WHERE tracking_id = :tracking_id) AS prior_attempt
             FROM runs WHERE run_id = :run_id
         """
         params = [
             {"name": "run_id", "value": {"stringValue": run_id}},
+            {"name": "tracking_id", "value": {"stringValue": tracking_id}},
         ]
 
         results = self._execute(sql, params, fetch=True)

@@ -2,7 +2,6 @@ import json
 import logging
 import os
 from decimal import Decimal  # Added import
-from uuid import uuid4
 
 import boto3
 import time_util
@@ -16,6 +15,15 @@ TIMESTAMP_COLUMNS = {"created_at", "sent_at", "updated_at"}
 DATABASE_NAME = os.environ["DATABASE_NAME"]
 RDS_CLUSTER_ARN = os.environ["RDS_CLUSTER_ARN"]
 RDS_CLUSTER_MASTER_USER_SECRET_ARN = os.environ["RDS_CLUSTER_MASTER_USER_SECRET_ARN"]
+
+# Only the first delivery of this queue message may make an SES request.
+START_SEND_ATTEMPT = """
+INSERT INTO email_send_attempts (tracking_id, email_id, expires_at)
+SELECT :tracking_id, email_id, now() + make_interval(days => CAST(:days AS integer))
+FROM emails WHERE email_id = :email_id AND run_id = :run_id
+ON CONFLICT (tracking_id) DO NOTHING
+RETURNING tracking_id
+"""
 
 # A sender and an SES notification may race. The first to resolve this
 # attempt wins, and only the first result for the original email counts.
@@ -258,16 +266,12 @@ class EmailRepository:
         ]
         self._execute(sql_string, sql_parameters)
 
-    def start_send_attempt(self, run_id: str, email_id: str, days: int) -> str:
-        """Commit the opaque correlation key before SES can emit any event."""
-        tracking_id = uuid4().hex
+    def start_send_attempt(
+        self, run_id: str, email_id: str, days: int, tracking_id: str
+    ) -> bool:
+        """Reserve the send before SES can emit events or a duplicate can send."""
         rows = self._execute(
-            """
-            INSERT INTO email_send_attempts (tracking_id, email_id, expires_at)
-            SELECT :tracking_id, email_id, now() + make_interval(days => CAST(:days AS integer))
-            FROM emails WHERE email_id = :email_id AND run_id = :run_id
-            RETURNING tracking_id
-            """,
+            START_SEND_ATTEMPT,
             [
                 self._create_param("tracking_id", tracking_id),
                 self._create_param("email_id", email_id),
@@ -276,9 +280,7 @@ class EmailRepository:
             ],
             fetch=True,
         )
-        if not rows:
-            raise EmailRepositoryError("No matching email for send attempt")
-        return tracking_id
+        return bool(rows)
 
     def finish_send_attempt(self, tracking_id: str, message_id: str | None) -> None:
         """Resolve the attempt, email and run in one atomic statement."""

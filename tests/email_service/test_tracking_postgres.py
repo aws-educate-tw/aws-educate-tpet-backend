@@ -61,13 +61,14 @@ def handler_queries(monkeypatch):
                     .replace(":offset", "0")
                 )
             else:
+                reserve = module.START_SEND_ATTEMPT
                 finished = module.FINISH_SEND_ATTEMPT
         consumer = runpy.run_path(str(SERVICE / "email_tracking/lambda_function.py"))
-        return history, finished, consumer["RECORD_EVENT"], consumer["EXPIRE"]
+        return history, reserve, finished, consumer["RECORD_EVENT"], consumer["EXPIRE"]
 
 
 def test_tracking_lifecycle(monkeypatch, tmp_path):
-    history, finished, record, expire = handler_queries(monkeypatch)
+    history, reserve, finished, record, expire = handler_queries(monkeypatch)
     events = [(i, "delivery" if i <= 96 else "bounce", 0) for i in range(1, 101)]
     events.extend((i, "open", 1) for i in range(1, 49))
     events.extend((i, "open", 2) for i in range(1, 25))
@@ -125,6 +126,42 @@ def test_tracking_lifecycle(monkeypatch, tmp_path):
             "SELECT json_build_array((SELECT count(*) FROM email_tracking_events), (SELECT count(*) FROM emails WHERE tracking_expired));",
         ]
     )
+    # Model an explicit SES rejection followed by a result-only retry.
+    # Replaying the original record cannot reserve it again. Replaying the
+    # DB write cannot increment the run's failure count twice.
+    rejected = "d" * 32
+    claim = (
+        reserve.replace(":tracking_id", f"'{rejected}'")
+        .replace(":days", "90")
+        .replace(":email_id", f"'{rejected}'")
+        .replace(":run_id", f"'{rejected}'")
+    )
+    fail = (
+        finished.replace(":tracking_id", f"'{rejected}'")
+        .replace(":state", "'FAILED'")
+        .replace(":message_id", "NULL")
+        + ";"
+    )
+    sql.extend(
+        [
+            f"""
+            INSERT INTO runs (run_id,run_type,status,created_at,created_year,created_year_month,created_year_month_day,
+                subject,template_file,template_file_id,track_opens,expected_email_send_count)
+            VALUES ('{rejected}','EMAIL','SENDING',now(),'2027','2027-01','2027-01-01','Test','{{}}','t',true,1);
+            INSERT INTO emails (email_id,run_id,created_at,recipient_email,subject,template_file_id,updated_at)
+            VALUES ('{rejected}','{rejected}',now(),'same@example.invalid','Test','t',now());
+            """,
+            f"WITH claimed AS ({claim}) SELECT count(*) FROM claimed;",
+            f"WITH claimed AS ({claim}) SELECT count(*) FROM claimed;",
+            fail,
+            fail,
+            f"""
+            SELECT json_build_array(r.status,success_email_count,failed_email_count,e.status,a.state,a.ses_message_id)
+            FROM runs r JOIN emails e USING (run_id) JOIN email_send_attempts a USING (email_id)
+            WHERE r.run_id='{rejected}';
+            """,
+        ]
+    )
     result = subprocess.run(
         [
             "docker",
@@ -145,9 +182,9 @@ def test_tracking_lifecycle(monkeypatch, tmp_path):
         timeout=90,
     )
     assert result.returncode == 0, result.stderr
-    run, rows, *metrics, ended, expired, remaining = map(
-        json.loads, result.stdout.splitlines()
-    )
+    output = list(map(json.loads, result.stdout.splitlines()))
+    run, rows, *metrics, ended, expired, remaining = output[:-3]
+    assert output[-3:] == [1, 0, ["FAILED", 0, 1, "FAILED", "FAILED", None]]
     assert run == ["SENT", 100, 0]
     assert len(rows) == 100
     first = [

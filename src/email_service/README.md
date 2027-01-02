@@ -10,6 +10,8 @@ An open means the SES tracking image was requested. Image blocking can hide real
 
 ### Rollout and pause
 
+The approved Preview trial uses 90 days of retention. Its only eligible recipients are testers who explicitly opt in and send a regular email to their signed-in mailbox. The API checks every spreadsheet row and the worker checks the actual destination against the stored sender again. The sender automatically inserts a tracking notice. The trial excludes RSVP, direct API recipients, CC and BCC. Dev and production remain disabled.
+
 1. Apply Alembic revision `23c9c45e28b1` before updating the service, even when tracking is off. The sender and history queries read the new columns. Existing runs default to `track_opens=false`.
 2. Confirm the recipient notice and retention period before enabling tracking. The Terraform defaults are `enable_open_tracking=false` and `open_tracking_retention_days=0`. A whole number of retention days greater than the 60-day SES tracking window provisions the event path and daily cleanup. Review the target environment's plan first.
 3. Enable the backend flag before building the UI with `NEXT_PUBLIC_EMAIL_OPEN_TRACKING_ENABLED=true`. Senders must still request `track_opens: true` per EMAIL or RSVP run. Each eligible HTML message must have one recipient and no CC or BCC.
@@ -19,7 +21,7 @@ An open means the SES tracking image was requested. Image blocking can hide real
 
 Before each tracked send, the worker stores a random attempt ID and supplies it as an SES tag. The Tokyo configuration set publishes Open, Delivery and Bounce events to a dedicated SNS topic. The consumer stores only the notification ID, attempt ID, event kind and UTC timestamp. A repeated SNS ID has no effect. A send response or its first event can confirm SES acceptance once. Delivery and bounce describe what happened after acceptance.
 
-If the SES result is uncertain, the attempt stays pending until a matching notification arrives. Check the sender and consumer errors before considering another send. Resending can deliver a second copy.
+If a confirmed SES result cannot be saved, the worker queues only the result for another database write. Replaying that record never invokes SES. A reservation keyed to the original queue message prevents a second tracked send on redelivery. A deliberate resend gets a new reservation. If the SES result is uncertain, the attempt stays pending until a matching notification arrives. If both storage and the queue handoff fail, inspect the dead-letter queue and reconcile the original attempt before considering a resend.
 
 Only the run owner can retrieve tracked history. After 60 days, an accepted attempt without an open shows as ended. At expiration, history hides the timestamps immediately. The daily job deletes the attempt and its events and leaves an expiration marker.
 

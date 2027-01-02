@@ -250,3 +250,55 @@ def test_absent_events_do_not_infer_tracking(load_handler, status, expired, expe
     sql, params = repo._execute.call_args.args
     assert "AND offset" not in sql
     assert params[-1]["value"]["longValue"] == 500
+
+
+@pytest.mark.parametrize(
+    "mailbox, addresses, code",
+    [
+        ("self@example.invalid", ["Self@example.invalid"], 202),
+        (
+            "self@example.invalid",
+            ["self@example.invalid", "other@example.invalid"],
+            400,
+        ),
+        ("self@example.invalid", [], 400),
+        (None, ["self@example.invalid"], 400),
+    ],
+)
+def test_preview_requires_own_mailbox(
+    load_handler, monkeypatch, mailbox, addresses, code
+):
+    monkeypatch.setenv("ENVIRONMENT", "preview")
+    monkeypatch.setenv("OPEN_TRACKING_ENABLED", "true")
+    handler = load_handler("validate_input")
+    handler.current_user_util = Mock()
+    handler.current_user_util.get_current_user_info.return_value = {
+        "user_id": "owner",
+        "email": mailbox,
+    }
+    handler.send_message_to_queue = Mock()
+    handler.get_file_info = Mock(return_value={"s3_object_key": "file"})
+    handler.get_template = Mock(return_value="<p>Test</p>")
+    handler.read_sheet_data_from_s3 = Mock(
+        return_value=([{"Email": address} for address in addresses], ["Email"])
+    )
+    body = {
+        "recipient_source": "SPREADSHEET",
+        "spreadsheet_file_id": "sheet",
+        "subject": "Preview",
+        "template_file_id": "template",
+        "track_opens": True,
+    }
+
+    def submit(data):
+        response = handler.lambda_handler(
+            {"headers": {"authorization": "Bearer example"}, "body": json.dumps(data)},
+            None,
+        )
+        return response["statusCode"]
+
+    assert submit({**body, "recipient_source": "DIRECT"}) == 400
+    assert submit({**body, "run_type": "RSVP"}) == 400
+    handler.send_message_to_queue.assert_not_called()
+    assert submit(body) == code
+    assert handler.send_message_to_queue.call_count == int(code == 202)

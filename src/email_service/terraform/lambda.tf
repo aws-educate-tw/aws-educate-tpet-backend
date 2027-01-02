@@ -898,16 +898,14 @@ module "send_email_lambda" {
         "arn:aws:ses:ap-northeast-1:${data.aws_caller_identity.this.account_id}:identity/aws-educate.tw"
       ], var.enable_open_tracking ? aws_sesv2_configuration_set.tracking[*].arn : [])
     },
-    sqs_receive_message = {
-      effect = "Allow",
-      actions = [
+    sender_queue = {
+      effect = "Allow"
+      actions = concat([
         "sqs:ReceiveMessage",
         "sqs:DeleteMessage",
         "sqs:GetQueueAttributes"
-      ],
-      resources = [
-        "arn:aws:sqs:${var.aws_region}:${data.aws_caller_identity.this.account_id}:${module.send_email_sqs.queue_name}"
-      ]
+      ], var.enable_open_tracking ? ["sqs:SendMessage"] : [])
+      resources = [module.send_email_sqs.queue_arn]
     },
     s3_crud = {
       effect = "Allow",

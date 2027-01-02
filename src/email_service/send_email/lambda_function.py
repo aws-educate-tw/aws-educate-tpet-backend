@@ -1,13 +1,14 @@
-import json  # Added for parsing JSON strings
+import json
 import logging
 import os
 import re
+from hashlib import sha256
 
 from email_repository import EmailRepository
 from run_repository import RunRepository
 from s3 import read_html_template_file_from_s3
 from ses import send_email
-from sqs import delete_sqs_message, get_sqs_message
+from sqs import enqueue_send_result, parse_send_result
 
 # Set up logging
 logger = logging.getLogger(__name__)
@@ -39,7 +40,7 @@ def _parse_json_field(json_string, default_value=None, field_name="field"):
     return default_value
 
 
-def _start_tracking(run, email, row, cc, bcc) -> tuple[str | None, str | None]:
+def _tracking_settings(run, email, row, cc, bcc) -> tuple[int, str | None]:
     """Only explicitly opted-in HTML runs with one destination are eligible."""
     configuration_set = os.getenv("SES_TRACKING_CONFIGURATION_SET", "").strip()
     try:
@@ -47,6 +48,7 @@ def _start_tracking(run, email, row, cc, bcc) -> tuple[str | None, str | None]:
     except ValueError:
         days = 0
     recipient = email["recipient_email"]
+    preview = ENVIRONMENT == "preview"
     if (
         not configuration_set
         or days <= 60
@@ -54,45 +56,51 @@ def _start_tracking(run, email, row, cc, bcc) -> tuple[str | None, str | None]:
         or run.get("run_type") not in ("EMAIL", "RSVP")
         or cc
         or bcc
-        or row.get("Email") != recipient
+        or not isinstance(row.get("Email"), str)
+        or row["Email"].casefold() != recipient.casefold()
         or not re.fullmatch(r"[^\s@,;<>]+@[^\s@,;<>]+\.[^\s@,;<>]+", recipient)
     ):
-        return None, None
+        return 0, None
+    if preview and (
+        run["run_type"] != "EMAIL"
+        or not isinstance(run.get("tracking_mailbox"), str)
+        or run["tracking_mailbox"].casefold() != recipient.casefold()
+    ):
+        return 0, None
+    return days, configuration_set
 
-    tracking_id = email_repository.start_send_attempt(
-        email["run_id"], email["email_id"], days
+
+def _reject_email(run_id: str, email_id: str):
+    email_repository.update_email_status(
+        run_id=run_id, email_id=email_id, status="FAILED"
     )
-    return tracking_id, configuration_set
+    run_repository.increment_failed_email_count(run_id)
+    run_repository.finalize_run_status_if_complete(run_id)
 
 
-def process_email(email_data: dict) -> None:
-    """
-    Process email sending for a given email record.
-
-    :param email_data: Dictionary containing complete email data including recipient and template information
-    """
+def process_email(email_data: dict, sqs_message_id: str) -> None:
     recipient_email = email_data.get("recipient_email")
-    email_id = email_data.get("email_id")
-    run_id = email_data.get("run_id")
+    email_id = email_data["email_id"]
+    run_id = email_data["run_id"]
 
-    logger.info("Ensuring database is awake before processing email %s", email_id)
+    # The envelope ID survives SQS redelivery. A deliberate resend gets a new ID.
+    tracking_id = sha256(sqs_message_id.encode()).hexdigest()[:32]
+    run_files = run_repository.get_run_files(run_id, tracking_id)
+    if not run_files:
+        raise ValueError("No matching run")
+    # Check even when new tracking is paused. An ambiguous attempt must never
+    # fall through to an untracked send. Leave unresolved retries for the DLQ.
+    if run_files.get("prior_attempt") == "PENDING":
+        raise RuntimeError("Earlier send outcome is still pending")
+    if run_files.get("prior_attempt"):
+        return
 
-    if not re.match(r"[^@]+@[^@]+\.[^@]+", recipient_email):
+    if not recipient_email or not re.match(r"[^@]+@[^@]+\.[^@]+", recipient_email):
         logger.warning("Invalid email address")
-        email_repository.update_email_status(
-            run_id=run_id, email_id=email_id, status="FAILED"
-        )
-        run_repository.increment_failed_email_count(run_id)
-        run_repository.finalize_run_status_if_complete(run_id)
+        _reject_email(run_id, email_id)
         return
 
     try:
-        # Get template and attachment files stored on the run by upsert_run,
-        # so no user access token is needed (e.g. for scheduled runs)
-        run_files = run_repository.get_run_files(run_id)
-        if not run_files:
-            raise ValueError(f"Run with ID {run_id} not found.")
-
         template_content = read_html_template_file_from_s3(
             bucket=BUCKET_NAME,
             template_file_s3_key=run_files["template_file"]["s3_object_key"],
@@ -107,35 +115,58 @@ def process_email(email_data: dict) -> None:
         if not isinstance(cc_list, list) or not isinstance(bcc_list, list):
             raise ValueError("Invalid copy recipients")
 
-        tracking_id, configuration_set = _start_tracking(
+        days, configuration_set = _tracking_settings(
             run_files, email_data, row_data, cc_list, bcc_list
         )
-        message_id, status = send_email(
-            subject=email_data.get("subject"),
-            template_content=template_content,
-            row=row_data,  # Use parsed row_data
-            display_name=email_data.get("display_name"),
-            reply_to=email_data.get("reply_to"),
-            sender_local_part=email_data.get("sender_local_part"),
-            attachment_files=run_files["attachment_files"],
-            is_generate_certificate=email_data.get("is_generate_certificate"),
-            run_id=run_id,
-            cc=cc_list,
-            bcc=bcc_list,
-            tracking_id=tracking_id,
-            configuration_set=configuration_set,
-        )
-        if tracking_id:
-            if status == "PENDING":
-                # SES may have accepted this request. Leave reconciliation to its events.
-                return
-            try:
-                email_repository.finish_send_attempt(tracking_id, message_id)
-            except Exception:
-                # A database error must not trigger redelivery after SES acceptance.
-                logger.error("Could not persist tracked send result (%s)", status)
-            return
+        if (
+            ENVIRONMENT == "preview"
+            and run_files.get("track_opens")
+            and not configuration_set
+        ):
+            raise ValueError("Ineligible preview tracking request")
+    except Exception as exc:
+        logger.error("Could not prepare email (%s)", type(exc).__name__)
+        _reject_email(run_id, email_id)
+        return
 
+    if configuration_set and not email_repository.start_send_attempt(
+        run_id, email_id, days, tracking_id
+    ):
+        # A concurrent delivery won the reservation or the email no longer exists.
+        return
+
+    message_id, status = send_email(
+        subject=email_data.get("subject"),
+        template_content=template_content,
+        row=row_data,  # Use parsed row_data
+        display_name=email_data.get("display_name"),
+        reply_to=email_data.get("reply_to"),
+        sender_local_part=email_data.get("sender_local_part"),
+        attachment_files=run_files["attachment_files"],
+        is_generate_certificate=email_data.get("is_generate_certificate"),
+        run_id=run_id,
+        cc=cc_list,
+        bcc=bcc_list,
+        tracking_id=tracking_id if configuration_set else None,
+        configuration_set=configuration_set,
+    )
+    if configuration_set:
+        if status == "PENDING":
+            # SES may have accepted this request. Await its event without guessing.
+            return
+        try:
+            email_repository.finish_send_attempt(tracking_id, message_id)
+        except Exception:
+            logger.warning("Deferring tracked result write (%s)", status)
+            try:
+                enqueue_send_result(SEND_EMAIL_SQS_QUEUE_URL, tracking_id, message_id)
+            except Exception:
+                # The publish itself may have succeeded. A second DB write is safe.
+                logger.error("Result handoff failed, retrying only the DB write")
+                email_repository.finish_send_attempt(tracking_id, message_id)
+        return
+
+    try:
         email_repository.update_email_status(
             run_id=run_id, email_id=email_id, status=status
         )
@@ -143,55 +174,27 @@ def process_email(email_data: dict) -> None:
             run_repository.increment_success_email_count(run_id)
         else:
             run_repository.increment_failed_email_count(run_id)
-    except Exception as e:
-        logger.error("Error processing email (%s)", type(e).__name__)
-        email_repository.update_email_status(
-            run_id=run_id, email_id=email_id, status="FAILED"
-        )
-        run_repository.increment_failed_email_count(run_id)
         run_repository.finalize_run_status_if_complete(run_id)
-        raise
-
-    run_repository.finalize_run_status_if_complete(run_id)
+    except Exception as exc:
+        # Legacy sends have no durable reservation. Retrying could deliver twice.
+        logger.error("Could not save untracked send result (%s)", type(exc).__name__)
 
 
 def lambda_handler(event, context):
-    """
-    AWS Lambda handler function to process SQS messages for sending emails.
-
-    :param event: The event data from SQS
-    :param context: The runtime information of the Lambda function
-    """
-    # Identify if the incoming event is a prewarm request
+    """SQS deletes successful records and retries only the failed batch items."""
     if event.get("action") == "PREWARM":
-        logger.info("Received a prewarm request. Skipping business logic.")
         return {"statusCode": 200, "body": "Successfully warmed up"}
 
+    failures = []
     for record in event["Records"]:
         try:
-            sqs_message = get_sqs_message(record)
-
-            # Process the email
-            process_email(sqs_message)
-
-            logger.info(
-                "Successfully processed email for run_id: %s", sqs_message.get("run_id")
-            )
-
-        except Exception as e:
-            logger.error("Error processing message (%s)", type(e).__name__)
-            raise
-        finally:
-            if SEND_EMAIL_SQS_QUEUE_URL:
-                try:
-                    delete_sqs_message(
-                        SEND_EMAIL_SQS_QUEUE_URL,
-                        sqs_message["receipt_handle"],
-                    )
-                    logger.info("Deleted message from SQS")
-                except Exception as e:
-                    logger.error("Error deleting SQS message (%s)", type(e).__name__)
+            body = json.loads(record["body"])
+            if "action" in body:
+                # These retries never reach SES or enqueue another retry.
+                email_repository.finish_send_attempt(*parse_send_result(body))
             else:
-                logger.error(
-                    "SQS_QUEUE_URL is not available: %s", SEND_EMAIL_SQS_QUEUE_URL
-                )
+                process_email(body, record["messageId"])
+        except Exception as exc:
+            logger.error("Error processing queue record (%s)", type(exc).__name__)
+            failures.append({"itemIdentifier": record["messageId"]})
+    return {"batchItemFailures": failures}

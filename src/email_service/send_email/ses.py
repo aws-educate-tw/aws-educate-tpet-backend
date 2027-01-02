@@ -1,5 +1,7 @@
 import logging
+import os
 import random
+import re
 import time
 from email.mime.application import MIMEApplication
 from pathlib import Path
@@ -22,6 +24,20 @@ tracked_ses_client = boto3.client(
     region_name="ap-northeast-1",
     config=Config(retries={"total_max_attempts": 1}),
 )
+
+
+def add_tracking_notice(html: str, days: int) -> str:
+    """Put the notice inside full HTML documents as well as template fragments."""
+    notice = (
+        '<p style="display:block;background:#fff;color:#243447;font-size:14px;line-height:1.5">'
+        "TPET open tracking test. This email contains a tracking image. "
+        "We record delivery, bounce and image load times to test email tracking. "
+        f"Tracking records are retained for {days} days. "
+        "An image load cannot confirm that you read the email.</p>"
+    )
+    body = re.search(r"<body\b[^>]*>", html, flags=re.IGNORECASE)
+    index = body.end() if body else 0
+    return html[:index] + notice + html[index:]
 
 
 def send_email_with_backoff_delay(delay_factor=1):
@@ -59,6 +75,10 @@ def send_email(
 
         formatted_row = {k: str(v) for k, v in row.items()}
         formatted_content = replace_placeholders(template_content, formatted_row)
+        if tracking_id:
+            formatted_content = add_tracking_notice(
+                formatted_content, int(os.environ["OPEN_TRACKING_RETENTION_DAYS"])
+            )
 
         msg = create_email_message(
             subject,

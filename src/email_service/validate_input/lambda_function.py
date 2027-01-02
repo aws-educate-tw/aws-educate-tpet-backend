@@ -697,6 +697,13 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                 return error_responder.create_error_response(
                     403, "Missing sender identity"
                 )
+            if ENVIRONMENT == "preview" and (
+                run_type != RunType.EMAIL.value
+                or recipient_source != RecipientSource.SPREADSHEET.value
+            ):
+                raise ValidationError(
+                    "Preview tracking requires an email spreadsheet for your own account."
+                )
 
         # Initialize error collector
         error_collector = ValidationErrorCollector()
@@ -941,6 +948,21 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                         spreadsheet_file_id, access_token, error_collector
                     )
                 )
+                if track_opens and ENVIRONMENT == "preview":
+                    mailbox = current_user_util.get_current_user_info().get("email")
+                    if (
+                        not isinstance(mailbox, str)
+                        or not mailbox
+                        or not rows
+                        or any(
+                            not isinstance(row.get("Email"), str)
+                            or row["Email"].casefold() != mailbox.casefold()
+                            for row in rows
+                        )
+                    ):
+                        raise ValidationError(
+                            "Preview tracking is limited to your signed-in email address."
+                        )
                 if template_content:
                     validate_template_variables(
                         template_content,
