@@ -54,7 +54,7 @@ def test_password_and_provider_response_stay_out_of_logs(login, caplog, limiter)
 
 
 @pytest.mark.parametrize("status", [429, 503])
-def test_dev_guard_response_precedes_parsing_and_auth(login, limiter, status):
+def test_dev_guard_precedes_validation_and_auth(login, limiter, status):
     handler, client, event = login
     event["body"] = "{"
     limiter.return_value = {
@@ -71,6 +71,17 @@ def test_dev_guard_response_precedes_parsing_and_auth(login, limiter, status):
         "Access-Control-Allow-Credentials": "true",
     }
     client.initiate_auth.assert_not_called()
+
+
+def test_dev_web_source_is_checked_but_never_forwarded_to_cognito(login, limiter):
+    handler, client, event = login
+    event["body"] = json.dumps({**json.loads(event["body"]), "login_source": "receipt"})
+    client.initiate_auth.return_value = {
+        "AuthenticationResult": {"AccessToken": "fixture-access-token"}
+    }
+    assert handler(event, None)["statusCode"] == 200
+    assert limiter.call_args.args[0]["headers"]["x-tpet-source"] == "receipt"
+    assert "receipt" not in str(client.initiate_auth.call_args)
 
 
 def test_only_direct_service_refresh_skips_limit(login, limiter):

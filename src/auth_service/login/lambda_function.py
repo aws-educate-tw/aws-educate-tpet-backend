@@ -83,7 +83,25 @@ def lambda_handler(event, context):
                 "body": "",
             }
 
+        # Only the dev web form supplies a signed source in the JSON envelope.
+        # An invalid body must still consume the connecting peer's quota.
+        if ENVIRONMENT == "dev":
+            try:
+                body = json.loads(event.get("body") or "{}")
+            except (json.JSONDecodeError, RecursionError):
+                body = None
+        else:
+            if event.get("body") is None:
+                raise ValueError("Request body is missing")
+            body = json.loads(event["body"])
+
         if ENVIRONMENT == "dev" and not is_service_refresh(event):
+            source = body.get("login_source") if isinstance(body, dict) else None
+            if isinstance(source, str):
+                event = {
+                    **event,
+                    "headers": {**event["headers"], "x-tpet-source": source},
+                }
             limited = guard(event, "password")
             if limited is not None:
                 if origin:
@@ -95,12 +113,6 @@ def lambda_handler(event, context):
                     )
                 return limited
 
-        # Check if the body exists
-        if event.get("body") is None:
-            raise ValueError("Request body is missing")
-
-        # Parse the request body
-        body = json.loads(event["body"])
         if ENVIRONMENT == "dev" and (
             not isinstance(body, dict)
             or not isinstance(body.get("account"), str)

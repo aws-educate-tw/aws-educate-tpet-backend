@@ -134,8 +134,16 @@ data "aws_ec2_managed_prefix_list" "cloudfront" {
   name  = "com.amazonaws.global.cloudfront.origin-facing"
 }
 
-locals {
-  login_rate_key = "/tpet/dev/login-rate-limit/key"
+data "aws_ssm_parameter" "login_rate_key" {
+  count           = var.environment == "dev" ? 1 : 0
+  name            = "/tpet/dev/login-rate-limit/key"
+  with_decryption = false
+  lifecycle {
+    postcondition {
+      condition     = self.type == "SecureString"
+      error_message = "Run scripts/bootstrap_login_limit_key.py in the dev account first."
+    }
+  }
 }
 
 module "login_lambda" {
@@ -165,7 +173,7 @@ module "login_lambda" {
     "DOMAIN_NAME"       = var.domain_name
     }, var.environment == "dev" ? {
     LOGIN_RATE_TABLE   = aws_dynamodb_table.login_rate_limit[0].name
-    LOGIN_RATE_KEY     = local.login_rate_key
+    LOGIN_RATE_KEY     = data.aws_ssm_parameter.login_rate_key[0].name
     CLOUDFRONT_ORIGINS = join(",", sort([for e in data.aws_ec2_managed_prefix_list.cloudfront[0].entries : e.cidr]))
   } : {})
 
@@ -210,7 +218,7 @@ module "login_lambda" {
     login_rate_key = {
       effect    = "Allow"
       actions   = ["ssm:GetParameter"]
-      resources = ["arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.this.account_id}:parameter${local.login_rate_key}"]
+      resources = [data.aws_ssm_parameter.login_rate_key[0].arn]
     }
   } : {})
 }
