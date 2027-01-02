@@ -107,6 +107,18 @@ aws-educate-tpet-backend
    terraform apply -var-file="dev.tfvars"
    ```
 
+## DynamoDB table names
+
+Use a literal lowercase snake_case name for each application table, such as
+`user` or `email_login_challenge`. Omit environment and TPET prefixes.
+The existing Slack alarm mapping and Terraform lock tables are the only
+infrastructure exceptions. CI checks tracked Terraform files on every PR.
+
+```sh
+python -m pip install python-hcl2==7.3.1
+python scripts/check_dynamodb_names.py
+```
+
 ## Contact
 
 If you encounter any issues, feel free to reach out at <dev@aws-educate.tw> or submit an issue.

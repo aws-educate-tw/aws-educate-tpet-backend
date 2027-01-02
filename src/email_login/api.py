@@ -195,7 +195,17 @@ def lambda_handler(event, context):
 
     started = time.monotonic()
     result = handle_http(event)
-    if event.get("rawPath", "").endswith("/verify") and result["statusCode"] >= 400:
+    if not event.get("rawPath", "").endswith("/verify"):
+        return result
+
+    status = result["statusCode"]
+    if (
+        status in (200, 400)
+        and event.get("requestContext", {}).get("http", {}).get("method") == "POST"
+    ):
+        # Include rejections before Cognito. Log only a 0/1 sample, never the proof.
+        print(json.dumps({"email_verification_success": int(status == 200)}))
+    if status >= 400:
         # Pending and ineligible requests skip Cognito. Delay only failures,
         # and subtract work already done so the usual response time is uniform.
         remaining = VERIFY_FAILURE_FLOOR_SECONDS - (time.monotonic() - started)

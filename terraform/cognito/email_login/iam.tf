@@ -27,7 +27,7 @@ resource "aws_iam_role_policy" "login" {
       {
         Effect   = "Allow"
         Action   = ["dynamodb:GetItem", "dynamodb:UpdateItem"]
-        Resource = aws_dynamodb_table.challenge.arn
+        Resource = aws_dynamodb_table.email_login_challenge.arn
       },
       {
         Effect   = "Allow"

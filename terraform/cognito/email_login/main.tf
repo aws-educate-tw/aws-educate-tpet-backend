@@ -1,11 +1,6 @@
 variable "pool_id" { type = string }
 variable "origin" { type = string }
 variable "enabled" { type = bool }
-variable "preview_client_id" { type = string }
-variable "web_client_id" {
-  type     = string
-  nullable = false
-}
 variable "outline_client_id" {
   type     = string
   nullable = false
@@ -37,7 +32,7 @@ locals {
   environment = {
     POOL_ID             = var.pool_id
     CLIENT_ID           = aws_cognito_user_pool_client.email.id
-    TABLE_NAME          = aws_dynamodb_table.challenge.name
+    TABLE_NAME          = aws_dynamodb_table.email_login_challenge.name
     KEY_PARAMETER       = local.parameter
     SERVICE_ACCOUNTS    = join(",", sort(tolist(local.service_accounts)))
     EMAIL_LOGIN_ENABLED = tostring(var.enabled)

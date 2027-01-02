@@ -24,10 +24,10 @@ resource "aws_lambda_function" "login" {
       SES_REGION   = "ap-northeast-1"
       } : {}, each.key == "trigger" && var.outline_client_id != "" ? {
       OUTLINE_CLIENT_ID = var.outline_client_id
-      } : {}, each.key == "trigger" && var.web_client_id != "" ? {
-      WEB_CLIENT_ID = var.web_client_id
-      } : {}, each.key == "trigger" && var.preview_client_id != "" ? {
-      PREVIEW_CLIENT_ID = var.preview_client_id
+      } : {}, each.key == "trigger" && contains(keys(var.managed_clients), "web") ? {
+      WEB_CLIENT_ID = var.managed_clients.web
+      } : {}, each.key == "trigger" && contains(keys(var.managed_clients), "preview") ? {
+      PREVIEW_CLIENT_ID = var.managed_clients.preview
     } : {})
   }
   tags       = local.tags

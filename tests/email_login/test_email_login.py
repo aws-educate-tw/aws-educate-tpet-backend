@@ -350,7 +350,7 @@ def test_verified_user_needs_no_individual_enrollment(app):
     assert values[":sub"] == "another-subject"
 
 
-def test_confirm_page_preview_cannot_consume_link_or_start_auth(app):
+def test_confirm_page_preview_cannot_consume_link_or_start_auth(app, capsys):
     _, link = issue(app)
     app.db.update_item.reset_mock()
     result = post(app, "preview", link)
@@ -362,6 +362,15 @@ def test_confirm_page_preview_cannot_consume_link_or_start_auth(app):
     app.db.get_item.return_value["Item"]["expires_at"] = NOW
     assert post(app, "preview", link)["statusCode"] == 400
     assert not verify(app, link)
+    assert capsys.readouterr().out == ""
+
+
+def test_verification_metric_counts_expired_proof_before_cognito(app, capsys):
+    _, link = issue(app)
+    app.db.get_item.return_value["Item"]["expires_at"] = NOW
+    assert post(app, "dev/verify", link)["statusCode"] == 400
+    app.pool.initiate_auth.assert_not_called()
+    assert json.loads(capsys.readouterr().out) == {"email_verification_success": 0}
 
 
 @pytest.mark.parametrize("proof_index", [0, 1])
@@ -502,7 +511,7 @@ def test_delivery_failure_has_no_sensitive_context_in_traceback(app, caplog):
 
 
 @pytest.mark.parametrize("wrong_attempts", [0, 5])
-def test_otp_through_all_custom_challenges(app, monkeypatch, wrong_attempts):
+def test_otp_through_all_custom_challenges(app, monkeypatch, wrong_attempts, capsys):
     # Use the actual mailed code, including its leading zero, as the API input.
     monkeypatch.setattr(app.api.secrets, "randbelow", lambda _: 1234567)
     otp, link = issue(app, "/emailHistory/run-42")
@@ -571,6 +580,11 @@ def test_otp_through_all_custom_challenges(app, monkeypatch, wrong_attempts):
     }
     assert post(app, "verify", otp)["statusCode"] == 400
     assert post(app, "verify", link)["statusCode"] == 400
+    # Wrong codes, over-limit OTP, successful OTP or link, and both replay attempts.
+    failures = wrong_attempts + 1 if wrong_attempts else 0
+    assert [json.loads(line) for line in capsys.readouterr().out.splitlines()] == [
+        {"email_verification_success": value} for value in [0] * failures + [1, 0, 0]
+    ]
 
 
 def test_preserve_alias_case_during_lookup_and_normalize_only_address_key(app):
@@ -649,13 +663,14 @@ def test_invalid_verification_has_common_response_and_time_floor(app, account, e
 
 
 @pytest.mark.parametrize("route", ["request", "preview", "verify"])
-def test_unavailable_dependency_does_not_report_a_bad_proof(app, route):
+def test_unavailable_dependency_does_not_report_a_bad_proof(app, route, capsys):
     _, link = issue(app)
     app.db.get_item.side_effect = ClientError(
         {"Error": {"Code": "ThrottlingException", "Message": EMAIL}}, "GetItem"
     )
     data = {"email": EMAIL} if route == "request" else link
     assert post(app, route, data) == app.api.response(503, error="Unavailable")
+    assert capsys.readouterr().out == ""
     if route == "verify":
         app.api.time.sleep.assert_called_once_with(5.0)
     else:

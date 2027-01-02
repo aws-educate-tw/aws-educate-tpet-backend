@@ -88,6 +88,7 @@ resource "aws_cognito_user_pool_client" "aws_educate_tpet_cognito_client" {
   allowed_oauth_scopes                 = ["aws.cognito.signin.user.admin", "email", "openid", "profile"]
   allowed_oauth_flows                  = ["implicit", "code"]
   explicit_auth_flows                  = ["USER_PASSWORD_AUTH"]
+  prevent_user_existence_errors        = var.environment == "dev" ? "ENABLED" : null
   supported_identity_providers         = ["COGNITO"]
 
   user_pool_id  = aws_cognito_user_pool.aws_educate_tpet_cognito_user_pool.id
