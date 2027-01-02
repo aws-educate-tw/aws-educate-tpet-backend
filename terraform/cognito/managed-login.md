@@ -6,7 +6,30 @@ challenge client. The lab uses Cognito's native email code and passkey options.
 The two email flows are independent. Passkeys belong to this exact dev login
 hostname and will not work on a production hostname.
 
-## Apply
+## Native email delivery
+
+The existing dev pilot already has three factors configured. Do not replay
+the initial setup below on that pool. Keep the current dev flags in
+`dev.tfvars`. Publishing the website must precede the switch from the local
+email origin to the fixed dev origin. Persist approved site flags in the
+same file at rollout to prevent a later plan from reverting them.
+
+Native email OTP [requires an Amazon SES configuration](https://docs.aws.amazon.com/cognito/latest/developerguide/user-pool-email.html).
+The separate SCRUM-800 sender in Tokyo does not configure Cognito.
+Before an active plan, verify the AWS account, SES production access and
+the shared domain in us-east-1. Both sending and identity verification must
+be enabled. If missing, stop and coordinate with the shared email stack
+owner. The Tokyo Easy DKIM identity can be used as a
+[replica parent](https://docs.aws.amazon.com/ses/latest/dg/send-email-authentication-dkim-deed.html)
+after approval. Do not create a second owner for the shared domain here.
+
+The active plan reads that verified identity and sets the dev user pool to
+`DEVELOPER` with `no-reply@aws-educate.tw`. Review the Cognito email service
+role requirement, quotas and sending costs. The sender is pool-wide, so test
+both receipt of a native code and password recovery. Keep the original
+password client unchanged. Do not rely on a code-entry screen as delivery evidence.
+
+## Initial setup for an inactive dev pool
 
 1. Follow the [dev runbook](email_login/README.md) with Terraform 1.13.4.
    Keep the live email origin and feature flag. For the current local lab
@@ -15,7 +38,7 @@ hostname and will not work on a production hostname.
    pre-authentication hook, client inventory, registry and optional TOTP.
    Record the original password baseline with the
    [disposable fixture](../../tests/email_login_regression/README.md).
-2. Review and apply a dev plan with `-var=dev_managed_login=prepare`. This
+2. Review and apply a dev plan with `-var=dev_managed_login=prepare -var=dev_web_login_check=false`. This
    styles the legacy hosted client and attaches a guard on the existing
    trigger function. The guard restricts new Outline sign-ins to confirmed,
    email-verified users outside the automation registry. It leaves the
@@ -27,7 +50,7 @@ hostname and will not work on a production hostname.
    `terraform/cognito`. Use the existing dev prefix and the same Outline
    callback. Check the branded page and a password round trip in a fresh
    browser. Switching login versions invalidates the hosted login cookie.
-4. Plan again with `-var=dev_managed_login=active`. Verify the expected
+4. Plan again with `-var=dev_managed_login=active -var=dev_web_login_check=false`. Verify the expected
    three factors and the exact prefix RP ID with user verification required.
    Only the Outline client opts in to choice-based authentication. Keep
    password plus TOTP for users with configured MFA. Review the saved plan

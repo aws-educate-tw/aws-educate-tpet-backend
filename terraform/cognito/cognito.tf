@@ -21,6 +21,15 @@ resource "aws_cognito_user_pool" "aws_educate_tpet_cognito_user_pool" {
   deletion_protection = "ACTIVE"
   user_pool_tier      = local.prepare_login ? "ESSENTIALS" : null
 
+  dynamic "email_configuration" {
+    for_each = data.aws_sesv2_email_identity.dev_login
+    content {
+      email_sending_account = "DEVELOPER"
+      source_arn            = email_configuration.value.arn
+      from_email_address    = "no-reply@${var.domain_name}"
+    }
+  }
+
   dynamic "sign_in_policy" {
     for_each = var.environment == "dev" ? [1] : []
     content {
