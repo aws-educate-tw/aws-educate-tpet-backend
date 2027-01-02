@@ -82,7 +82,9 @@ def app(monkeypatch):
         ("email", "human", "true", "CONFIRMED", "", True),
     ],
 )
-def test_pre_auth_scope(app, monkeypatch, client_id, username, verified, status, registry, allowed):
+def test_pre_auth_scope(
+    app, monkeypatch, client_id, username, verified, status, registry, allowed
+):
     monkeypatch.setenv("OUTLINE_CLIENT_ID", "outline")
     monkeypatch.setenv("WEB_CLIENT_ID", "web")
     monkeypatch.setenv("SERVICE_ACCOUNTS", registry)
@@ -92,9 +94,12 @@ def test_pre_auth_scope(app, monkeypatch, client_id, username, verified, status,
         "userPoolId": "pool",
         "userName": username,
         "callerContext": {"clientId": client_id},
-        "request": {"userAttributes": {
-            "email_verified": verified, "cognito:user_status": status,
-        }},
+        "request": {
+            "userAttributes": {
+                "email_verified": verified,
+                "cognito:user_status": status,
+            }
+        },
         "response": {},
     }
     if allowed:
