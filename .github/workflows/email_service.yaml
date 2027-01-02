@@ -2,6 +2,7 @@ name: "Email Service Infrastructure Change Management Pipeline with GitHub Actio
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, unlabeled]
     paths:
       - src/email_service/**
   push:
@@ -39,7 +40,13 @@ permissions:
 jobs:
   preview:
     name: "Deploy Preview Environment"
-    if: github.event_name == 'pull_request' && github.event.action != 'closed'
+    if: >-
+      github.event_name == 'pull_request' &&
+      !contains(github.event.pull_request.labels.*.name, 'hold/email-preview') &&
+      (github.event.action != 'unlabeled' || github.event.label.name == 'hold/email-preview')
+    concurrency:
+      group: email-service-preview
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     outputs:
       api_ready: ${{ steps.api-ready.outcome == 'success' }}
@@ -74,6 +81,7 @@ jobs:
       - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.9.3
+          terraform_wrapper: false
 
       - name: Terraform Init
         id: init
@@ -317,6 +325,13 @@ jobs:
           terraform apply -var-file='preview.tfvars' -parallelism=1 -auto-approve 2>&1 | ${{ env.GREP_FILTER }}
         working-directory: ${{ env.TF_DIR }}
 
+      - name: Verify deployed Lambda images against ECR
+        id: verify-images
+        working-directory: ${{ env.TF_DIR }}
+        run: python3 verify_images.py preview
+        env:
+          AWS_REGION: us-west-1
+
       - name: Configure AWS credentials
         uses: aws-actions/configure-aws-credentials@v4
         with:
@@ -469,7 +484,8 @@ jobs:
                       comment.body.includes('Test Results'));
             });
 
-            const tfExitCode = '${{ steps.apply.outcome }}' === 'success' ? 0 : 1;
+            const tfExitCode = '${{ steps.apply.outcome }}' === 'success' &&
+              '${{ steps.verify-images.outcome }}' === 'success' ? 0 : 1;
             const testExitCode = '${{ steps.newman.outcome }}' === 'success' ? 0 : 1;
 
             // Get short SHA
@@ -563,6 +579,7 @@ jobs:
       - uses: hashicorp/setup-terraform@v3
         with:
           terraform_version: 1.9.3
+          terraform_wrapper: false
 
       - name: Set Environment Variables
         run: |
@@ -769,6 +786,11 @@ jobs:
           set -o pipefail
           terraform apply -var-file='${{ env.TF_VARS_FILE }}' -parallelism=1 -auto-approve 2>&1 | ${{ env.GREP_FILTER }}
         working-directory: ${{ env.TF_DIR }}
+
+      - name: Verify deployed Lambda images against ECR
+        id: verify-images
+        working-directory: ${{ env.TF_DIR }}
+        run: python3 verify_images.py ${{ env.ENVIRONMENT }}
 
       - name: Slack Notification
         uses: 8398a7/action-slack@v3

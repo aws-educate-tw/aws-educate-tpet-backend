@@ -40,3 +40,20 @@ terraform test -var-file=dev.tfvars
 ```
 
 The PostgreSQL test prints a synthetic NDJSON path. Pipe that file to `metrics -stdin` from `analytics-service` v0.1.0. Expect 96 deliveries, 4 bounces and 72 estimated opens across 48 distinct sends with a signal. The [projection](db/tracking_metrics.sql) binds one authorized run and omits message content, addresses and transport metadata. Keep these pseudonymous exports private. The application does not send them to a remote analytics endpoint.
+
+### Container deployment checks
+
+For a review before deployment, add the `hold/email-preview` label before pushing.
+Removing that label triggers the Preview job. The label does not stop a running
+job. Check for other users of the shared Preview before releasing the hold.
+
+Each container gets a tag derived from its own build context. Terraform waits
+for the pushes, resolves those tags in ECR and pins the Lambda functions by
+digest. After apply, the workflow compares the Terraform manifest, the current
+ECR tags and Lambda's resolved image URIs before running API checks. A mismatch
+fails the deployment even if the health endpoint succeeds.
+
+To repeat the read-only check from an initialized Preview Terraform directory,
+run `AWS_REGION=us-west-1 python3 verify_images.py preview` with the Preview
+backend selected. If a check fails, inspect the affected function, tag and
+digest before redeploying. Do not replay a send to test deployment health.

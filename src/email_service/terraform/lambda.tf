@@ -28,12 +28,68 @@ locals {
   bucket_name         = "${var.environment}-${var.bucket_name}"
   private_bucket_name = "${var.environment}-${var.private_bucket_name}"
 
-  path_include  = ["**"]
-  path_exclude  = ["**/__pycache__/**"]
-  files_include = setunion([for f in local.path_include : fileset(local.source_path, f)]...)
-  files_exclude = setunion([for f in local.path_exclude : fileset(local.source_path, f)]...)
-  files         = sort(setsubtract(local.files_include, local.files_exclude))
-  dir_sha       = sha1(join("", [for f in local.files : filesha1("${local.source_path}/${f}")]))
+  # Hash only the build context, including relative paths so renames invalidate the tag.
+  image_repositories = {
+    health_check           = local.health_check_function_name_and_ecr_repo_name
+    validate_input         = local.validate_input_function_name_and_ecr_repo_name
+    auto_resume            = local.auto_resume_aurora_function_name_and_ecr_repo_name
+    upsert_run             = local.upsert_run_function_name_and_ecr_repo_name
+    create_email           = local.create_email_function_name_and_ecr_repo_name
+    send_email             = local.send_email_function_name_and_ecr_repo_name
+    list_runs              = local.list_runs_function_name_and_ecr_repo_name
+    create_run             = local.create_run_function_name_and_ecr_repo_name
+    get_run                = local.get_run_function_name_and_ecr_repo_name
+    list_emails            = local.list_emails_function_name_and_ecr_repo_name
+    update_run_schedule    = local.update_run_schedule_function_name_and_ecr_repo_name
+    dispatch_scheduled_run = local.dispatch_scheduled_run_function_name_and_ecr_repo_name
+  }
+  image_tags = {
+    for folder, repo in local.image_repositories : folder => sha256(jsonencode({
+      for file in fileset("${local.source_path}/${folder}", "**") :
+      file => filesha256("${local.source_path}/${folder}/${file}")
+      if !contains(split("/", file), "__pycache__")
+    }))
+  }
+}
+
+# Resolve the pushed tag in ECR after the builds. The Docker provider's resource
+# ID can still refer to the previous manifest during a replacement.
+data "aws_ecr_image" "deployed" {
+  for_each        = local.image_repositories
+  repository_name = each.value
+  image_tag       = local.image_tags[each.key]
+
+  depends_on = [
+    module.health_check_docker_image,
+    module.validate_input_docker_image,
+    module.auto_resume_aurora_docker_image,
+    module.upsert_run_docker_image,
+    module.create_email_docker_image,
+    module.send_email_docker_image,
+    module.list_runs_docker_image,
+    module.create_run_docker_image,
+    module.get_run_docker_image,
+    module.list_emails_docker_image,
+    module.update_run_schedule_docker_image,
+    module.dispatch_scheduled_run_docker_image,
+  ]
+}
+
+locals {
+  image_uris = {
+    for folder, image in data.aws_ecr_image.deployed :
+    folder => "${data.aws_caller_identity.this.account_id}.dkr.ecr.${var.aws_region}.amazonaws.com/${image.repository_name}@${image.image_digest}"
+  }
+}
+
+output "lambda_images" {
+  description = "Expected image and source tag for each container Lambda in this deployment."
+  value = {
+    for folder, repo in local.image_repositories : repo => {
+      uri = local.image_uris[folder]
+      tag = local.image_tags[folder]
+    }
+  }
 }
 
 provider "docker" {
@@ -66,7 +122,7 @@ module "health_check_lambda" {
   ##################
   package_type  = "Image"
   architectures = [var.lambda_architecture]
-  image_uri     = module.health_check_docker_image.image_uri
+  image_uri     = local.image_uris["health_check"]
 
   publish = true # Whether to publish creation/change as new Lambda Function Version.
 
@@ -123,7 +179,8 @@ module "health_check_docker_image" {
 
   create_ecr_repo      = true
   keep_remotely        = true
-  use_image_tag        = false
+  use_image_tag        = true
+  image_tag            = local.image_tags["health_check"]
   image_tag_mutability = "MUTABLE"
   ecr_repo             = local.health_check_function_name_and_ecr_repo_name
   ecr_repo_lifecycle_policy = jsonencode({
@@ -146,7 +203,7 @@ module "health_check_docker_image" {
   # docker_file_path = "${local.source_path}/path/to/Dockerfile" # set `docker_file_path` If your Dockerfile is not in `source_path`
   source_path = "${local.source_path}/health_check/" # Remember to change
   triggers = {
-    dir_sha = local.dir_sha
+    source_hash = local.image_tags["health_check"]
   }
 
 }
@@ -174,7 +231,7 @@ module "validate_input_lambda" {
   ##################
   package_type  = "Image"
   architectures = [var.lambda_architecture]
-  image_uri     = module.validate_input_docker_image.image_uri # Remember to change
+  image_uri     = local.image_uris["validate_input"] # Remember to change
 
   publish = true # Whether to publish creation/change as new Lambda Function Version.
 
@@ -267,7 +324,8 @@ module "validate_input_docker_image" {
 
   create_ecr_repo      = true
   keep_remotely        = true
-  use_image_tag        = false
+  use_image_tag        = true
+  image_tag            = local.image_tags["validate_input"]
   image_tag_mutability = "MUTABLE"
   ecr_repo             = local.validate_input_function_name_and_ecr_repo_name # Remember to change
   ecr_repo_lifecycle_policy = jsonencode({
@@ -290,7 +348,7 @@ module "validate_input_docker_image" {
   # docker_file_path = "${local.source_path}/path/to/Dockerfile" # set `docker_file_path` If your Dockerfile is not in `source_path`
   source_path = "${local.source_path}/validate_input/" # Remember to change
   triggers = {
-    dir_sha = local.dir_sha
+    source_hash = local.image_tags["validate_input"]
   }
 
 }
@@ -322,7 +380,7 @@ module "auto_resume_aurora_lambda" {
   ##################
   package_type  = "Image"
   architectures = [var.lambda_architecture]
-  image_uri     = module.auto_resume_aurora_docker_image.image_uri # Remember to change
+  image_uri     = local.image_uris["auto_resume"] # Remember to change
 
   publish = true # Whether to publish creation/change as new Lambda Function Version.
 
@@ -426,7 +484,8 @@ module "auto_resume_aurora_docker_image" {
 
   create_ecr_repo      = true
   keep_remotely        = true
-  use_image_tag        = false
+  use_image_tag        = true
+  image_tag            = local.image_tags["auto_resume"]
   image_tag_mutability = "MUTABLE"
   ecr_repo             = local.auto_resume_aurora_function_name_and_ecr_repo_name # Remember to change
   ecr_repo_lifecycle_policy = jsonencode({
@@ -449,7 +508,7 @@ module "auto_resume_aurora_docker_image" {
   # docker_file_path = "${local.source_path}/path/to/Dockerfile" # set `docker_file_path` If your Dockerfile is not in `source_path`
   source_path = "${local.source_path}/auto_resume/" # Remember to change
   triggers = {
-    dir_sha = local.dir_sha
+    source_hash = local.image_tags["auto_resume"]
   }
 
 }
@@ -481,7 +540,7 @@ module "upsert_run_lambda" {
   ##################
   package_type  = "Image"
   architectures = [var.lambda_architecture]
-  image_uri     = module.upsert_run_docker_image.image_uri # Remember to change
+  image_uri     = local.image_uris["upsert_run"] # Remember to change
 
   publish = true # Whether to publish creation/change as new Lambda Function Version.
 
@@ -585,7 +644,8 @@ module "upsert_run_docker_image" {
 
   create_ecr_repo      = true
   keep_remotely        = true
-  use_image_tag        = false
+  use_image_tag        = true
+  image_tag            = local.image_tags["upsert_run"]
   image_tag_mutability = "MUTABLE"
   ecr_repo             = local.upsert_run_function_name_and_ecr_repo_name # Remember to change
   ecr_repo_lifecycle_policy = jsonencode({
@@ -608,7 +668,7 @@ module "upsert_run_docker_image" {
   # docker_file_path = "${local.source_path}/path/to/Dockerfile" # set `docker_file_path` If your Dockerfile is not in `source_path`
   source_path = "${local.source_path}/upsert_run/" # Remember to change
   triggers = {
-    dir_sha = local.dir_sha
+    source_hash = local.image_tags["upsert_run"]
   }
 
 }
@@ -640,7 +700,7 @@ module "create_email_lambda" {
   ##################
   package_type  = "Image"
   architectures = [var.lambda_architecture]
-  image_uri     = module.create_email_docker_image.image_uri # Remember to change
+  image_uri     = local.image_uris["create_email"] # Remember to change
 
   publish = true # Whether to publish creation/change as new Lambda Function Version.
 
@@ -774,7 +834,8 @@ module "create_email_docker_image" {
 
   create_ecr_repo      = true
   keep_remotely        = true
-  use_image_tag        = false
+  use_image_tag        = true
+  image_tag            = local.image_tags["create_email"]
   image_tag_mutability = "MUTABLE"
   ecr_repo             = local.create_email_function_name_and_ecr_repo_name # Remember to change
   ecr_repo_lifecycle_policy = jsonencode({
@@ -797,7 +858,7 @@ module "create_email_docker_image" {
   # docker_file_path = "${local.source_path}/path/to/Dockerfile" # set `docker_file_path` If your Dockerfile is not in `source_path`
   source_path = "${local.source_path}/create_email/" # Remember to change
   triggers = {
-    dir_sha = local.dir_sha
+    source_hash = local.image_tags["create_email"]
   }
 
 }
@@ -829,7 +890,7 @@ module "send_email_lambda" {
   ##################
   package_type  = "Image"
   architectures = [var.lambda_architecture]
-  image_uri     = module.send_email_docker_image.image_uri
+  image_uri     = local.image_uris["send_email"]
 
   publish = true # Whether to publish creation/change as new Lambda Function Version.
 
@@ -937,7 +998,8 @@ module "send_email_docker_image" {
 
   create_ecr_repo      = true
   keep_remotely        = true
-  use_image_tag        = false
+  use_image_tag        = true
+  image_tag            = local.image_tags["send_email"]
   image_tag_mutability = "MUTABLE"
   ecr_repo             = local.send_email_function_name_and_ecr_repo_name
   ecr_repo_lifecycle_policy = jsonencode({
@@ -960,7 +1022,7 @@ module "send_email_docker_image" {
   # docker_file_path = "${local.source_path}/path/to/Dockerfile" # set `docker_file_path` If your Dockerfile is not in `source_path`
   source_path = "${local.source_path}/send_email/" # Remember to change
   triggers = {
-    dir_sha = local.dir_sha
+    source_hash = local.image_tags["send_email"]
   }
 
 }
@@ -988,7 +1050,7 @@ module "list_runs_lambda" {
   ##################
   package_type  = "Image"
   architectures = [var.lambda_architecture]
-  image_uri     = module.list_runs_docker_image.image_uri # Remember to change
+  image_uri     = local.image_uris["list_runs"] # Remember to change
 
   publish = true # Whether to publish creation/change as new Lambda Function Version.
 
@@ -1079,7 +1141,8 @@ module "list_runs_docker_image" {
 
   create_ecr_repo      = true
   keep_remotely        = true
-  use_image_tag        = false
+  use_image_tag        = true
+  image_tag            = local.image_tags["list_runs"]
   image_tag_mutability = "MUTABLE"
   ecr_repo             = local.list_runs_function_name_and_ecr_repo_name # Remember to change
   ecr_repo_lifecycle_policy = jsonencode({
@@ -1102,7 +1165,7 @@ module "list_runs_docker_image" {
   # docker_file_path = "${local.source_path}/path/to/Dockerfile" # set `docker_file_path` If your Dockerfile is not in `source_path`
   source_path = "${local.source_path}/list_runs/" # Remember to change
   triggers = {
-    dir_sha = local.dir_sha
+    source_hash = local.image_tags["list_runs"]
   }
 
 }
@@ -1130,7 +1193,7 @@ module "create_run_lambda" {
   ##################
   package_type  = "Image"
   architectures = [var.lambda_architecture]
-  image_uri     = module.create_run_docker_image.image_uri # Remember to change
+  image_uri     = local.image_uris["create_run"] # Remember to change
 
   publish = true # Whether to publish creation/change as new Lambda Function Version.
 
@@ -1231,7 +1294,8 @@ module "create_run_docker_image" {
 
   create_ecr_repo      = true
   keep_remotely        = true
-  use_image_tag        = false
+  use_image_tag        = true
+  image_tag            = local.image_tags["create_run"]
   image_tag_mutability = "MUTABLE"
   ecr_repo             = local.create_run_function_name_and_ecr_repo_name # Remember to change
   ecr_repo_lifecycle_policy = jsonencode({
@@ -1254,7 +1318,7 @@ module "create_run_docker_image" {
   # docker_file_path = "${local.source_path}/path/to/Dockerfile" # set `docker_file_path` If your Dockerfile is not in `source_path`
   source_path = "${local.source_path}/create_run/" # Remember to change
   triggers = {
-    dir_sha = local.dir_sha
+    source_hash = local.image_tags["create_run"]
   }
 
 }
@@ -1281,7 +1345,7 @@ module "get_run_lambda" {
   ##################
   package_type  = "Image"
   architectures = [var.lambda_architecture]
-  image_uri     = module.get_run_docker_image.image_uri # Remember to change
+  image_uri     = local.image_uris["get_run"] # Remember to change
 
   publish = true # Whether to publish creation/change as new Lambda Function Version.
 
@@ -1372,7 +1436,8 @@ module "get_run_docker_image" {
 
   create_ecr_repo      = true
   keep_remotely        = true
-  use_image_tag        = false
+  use_image_tag        = true
+  image_tag            = local.image_tags["get_run"]
   image_tag_mutability = "MUTABLE"
   ecr_repo             = local.get_run_function_name_and_ecr_repo_name # Remember to change
   ecr_repo_lifecycle_policy = jsonencode({
@@ -1395,7 +1460,7 @@ module "get_run_docker_image" {
   # docker_file_path = "${local.source_path}/path/to/Dockerfile" # set `docker_file_path` If your Dockerfile is not in `source_path`
   source_path = "${local.source_path}/get_run/" # Remember to change
   triggers = {
-    dir_sha = local.dir_sha
+    source_hash = local.image_tags["get_run"]
   }
 
 }
@@ -1424,7 +1489,7 @@ module "list_emails_lambda" {
   ##################
   package_type  = "Image"
   architectures = [var.lambda_architecture]
-  image_uri     = module.list_emails_docker_image.image_uri # Remember to change
+  image_uri     = local.image_uris["list_emails"] # Remember to change
 
   publish = true # Whether to publish creation/change as new Lambda Function Version.
 
@@ -1514,7 +1579,8 @@ module "list_emails_docker_image" {
 
   create_ecr_repo      = true
   keep_remotely        = true
-  use_image_tag        = false
+  use_image_tag        = true
+  image_tag            = local.image_tags["list_emails"]
   image_tag_mutability = "MUTABLE"
   ecr_repo             = local.list_emails_function_name_and_ecr_repo_name # Remember to change
   ecr_repo_lifecycle_policy = jsonencode({
@@ -1537,7 +1603,7 @@ module "list_emails_docker_image" {
   # docker_file_path = "${local.source_path}/path/to/Dockerfile" # set `docker_file_path` If your Dockerfile is not in `source_path`
   source_path = "${local.source_path}/list_emails/" # Remember to change
   triggers = {
-    dir_sha = local.dir_sha
+    source_hash = local.image_tags["list_emails"]
   }
 
 }
@@ -1565,7 +1631,7 @@ module "update_run_schedule_lambda" {
   ##################
   package_type  = "Image"
   architectures = [var.lambda_architecture]
-  image_uri     = module.update_run_schedule_docker_image.image_uri # Remember to change
+  image_uri     = local.image_uris["update_run_schedule"] # Remember to change
 
   publish = true # Whether to publish creation/change as new Lambda Function Version.
 
@@ -1665,7 +1731,8 @@ module "update_run_schedule_docker_image" {
 
   create_ecr_repo      = true
   keep_remotely        = true
-  use_image_tag        = false
+  use_image_tag        = true
+  image_tag            = local.image_tags["update_run_schedule"]
   image_tag_mutability = "MUTABLE"
   ecr_repo             = local.update_run_schedule_function_name_and_ecr_repo_name # Remember to change
   ecr_repo_lifecycle_policy = jsonencode({
@@ -1688,7 +1755,7 @@ module "update_run_schedule_docker_image" {
   # docker_file_path = "${local.source_path}/path/to/Dockerfile" # set `docker_file_path` If your Dockerfile is not in `source_path`
   source_path = "${local.source_path}/update_run_schedule/" # Remember to change
   triggers = {
-    dir_sha = local.dir_sha
+    source_hash = local.image_tags["update_run_schedule"]
   }
 
 }
@@ -1716,7 +1783,7 @@ module "dispatch_scheduled_run_lambda" {
   ##################
   package_type  = "Image"
   architectures = [var.lambda_architecture]
-  image_uri     = module.dispatch_scheduled_run_docker_image.image_uri # Remember to change
+  image_uri     = local.image_uris["dispatch_scheduled_run"] # Remember to change
 
   publish = true # Whether to publish creation/change as new Lambda Function Version.
 
@@ -1808,7 +1875,8 @@ module "dispatch_scheduled_run_docker_image" {
 
   create_ecr_repo      = true
   keep_remotely        = true
-  use_image_tag        = false
+  use_image_tag        = true
+  image_tag            = local.image_tags["dispatch_scheduled_run"]
   image_tag_mutability = "MUTABLE"
   ecr_repo             = local.dispatch_scheduled_run_function_name_and_ecr_repo_name # Remember to change
   ecr_repo_lifecycle_policy = jsonencode({
@@ -1831,7 +1899,7 @@ module "dispatch_scheduled_run_docker_image" {
   # docker_file_path = "${local.source_path}/path/to/Dockerfile" # set `docker_file_path` If your Dockerfile is not in `source_path`
   source_path = "${local.source_path}/dispatch_scheduled_run/" # Remember to change
   triggers = {
-    dir_sha = local.dir_sha
+    source_hash = local.image_tags["dispatch_scheduled_run"]
   }
 
 }
