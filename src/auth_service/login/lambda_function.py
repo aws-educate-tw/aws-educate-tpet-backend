@@ -43,8 +43,6 @@ def lambda_handler(event, context):
         logger.info("Received a prewarm request. Skipping business logic.")
         return {"statusCode": 200, "body": "Successfully warmed up"}
     try:
-        logger.info("Event: %s", event)
-
         # Get the origin of the request
         origin = event["headers"].get("origin")
 
@@ -74,8 +72,6 @@ def lambda_handler(event, context):
             AuthFlow="USER_PASSWORD_AUTH",
             AuthParameters={"USERNAME": body["account"], "PASSWORD": body["password"]},
         )
-
-        logger.info("Cognito auth response: %s", response)
 
         # Check if a new password is required
         if response.get("ChallengeName") == "NEW_PASSWORD_REQUIRED":
@@ -134,7 +130,7 @@ def lambda_handler(event, context):
         }
     except ClientError as e:
         # Handle Cognito client errors
-        logger.error("Cognito client error: %s", e)
+        logger.error("Cognito sign-in failed")
         return {
             "statusCode": 400,
             "headers": {
@@ -144,9 +140,9 @@ def lambda_handler(event, context):
             },
             "body": json.dumps({"message": e.response["Error"]["Message"]}),
         }
-    except json.JSONDecodeError as e:
+    except json.JSONDecodeError:
         # Handle JSON decoding errors
-        logger.error("JSON decode error: %s", e)
+        logger.error("Invalid sign-in request format")
         return {
             "statusCode": 400,
             "headers": {
@@ -158,7 +154,7 @@ def lambda_handler(event, context):
         }
     except ValueError as e:
         # Handle missing body error
-        logger.error("ValueError: %s", e)
+        logger.error("Invalid sign-in request")
         return {
             "statusCode": 400,
             "headers": {
