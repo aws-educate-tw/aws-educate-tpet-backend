@@ -29,7 +29,9 @@ class AuthService:
         }
 
         try:
-            response = requests.get(f"{self.base_url}/auth/users/me", headers=headers)
+            response = requests.get(
+                f"{self.base_url}/auth/users/me", headers=headers, timeout=5
+            )
             response.raise_for_status()
             return response.json()
         except requests.exceptions.HTTPError as http_err:

@@ -48,8 +48,8 @@ def generate_certificate(
                     PRIVATE_BUCKET_NAME, CERTIFICATE_TEMPLATE_FILE_S3_OBJECT_KEY
                 )
                 template_path.write_bytes(template_content)
-            except Exception as e:
-                logger.error("Error reading template file from S3: %s", e)
+            except Exception:
+                logger.error("Error reading template file from S3")
                 raise
 
         # Generate certificate
@@ -80,22 +80,20 @@ def generate_certificate(
                 tw.write_text(page)
                 doc.subset_fonts()
                 doc.save(str(output_path), deflate=True, garbage=3, clean=True)
-        except Exception as e:
-            logger.error("Error generating certificate: %s", e)
+        except Exception:
+            logger.error("Error generating certificate")
             raise
 
         # Upload and clean up
         try:
             certificate_s3_object_key = f"runs/{run_id}/certificates/{output_path.name}"
             upload_file_to_s3(str(output_path), BUCKET_NAME, certificate_s3_object_key)
-        except Exception as e:
-            logger.error("Error uploading file to S3: %s", e)
+        except Exception:
+            logger.error("Error uploading file to S3")
             raise
 
-        logger.info(
-            "Certificate generated and uploaded to S3: %s", certificate_s3_object_key
-        )
+        logger.info("Certificate generated and uploaded to S3")
         return str(output_path)
     except Exception as e:
-        logger.error("Failed to generate certificate: %s", e)
+        logger.error("Failed to generate certificate (%s)", type(e).__name__)
         raise

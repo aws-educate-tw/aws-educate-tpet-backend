@@ -67,3 +67,25 @@ variable "private_bucket_name" {
   type        = string
   default     = "aws-educate-tpet-private-bucket"
 }
+
+variable "enable_open_tracking" {
+  description = "Allow senders to opt in to open tracking after the recipient notice and retention period have been approved."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "open_tracking_retention_days" {
+  description = "Approved retention for new attempts. Keep this configured when stopping new sends so ingestion and cleanup continue. Zero removes the tracking infrastructure."
+  type        = number
+  default     = 0
+  nullable    = false
+
+  validation {
+    condition = (
+      (var.open_tracking_retention_days == 0 && !var.enable_open_tracking) ||
+      (var.open_tracking_retention_days > 60 && floor(var.open_tracking_retention_days) == var.open_tracking_retention_days)
+    )
+    error_message = "Specify a whole number of days beyond the SES 60-day tracking window, or zero when tracking is disabled."
+  }
+}

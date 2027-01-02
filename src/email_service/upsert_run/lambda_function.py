@@ -234,7 +234,7 @@ def process_record(record: dict[str, Any], aws_request_id: str) -> None:
 
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     """Main Lambda function handler for upsert run operations."""
-    logger.info("Lambda triggered with event: %s", event)
+    logger.info("Lambda invoked")
 
     if event.get("action") == "PREWARM":
         logger.info("Received a prewarm request. Skipping business logic.")

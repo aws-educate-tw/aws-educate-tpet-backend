@@ -1,39 +1,39 @@
 import json
-import logging
+import re
 
 import boto3
 
-logger = logging.getLogger(__name__)
-logger.setLevel(logging.INFO)
-
-# Initialize SQS client
 sqs_client = boto3.client("sqs")
+FINISH_ACTION = "FINISH_SEND_ATTEMPT"
 
 
-def delete_sqs_message(queue_url: str, receipt_handle: str) -> None:
-    """
-    Delete a message from an SQS queue.
+def enqueue_send_result(
+    queue_url: str, tracking_id: str, message_id: str | None
+) -> None:
+    """Defer only the idempotent DB write. Never queue the actual email again."""
+    sqs_client.send_message(
+        QueueUrl=queue_url,
+        DelaySeconds=30,
+        MessageBody=json.dumps(
+            {
+                "action": FINISH_ACTION,
+                "tracking_id": tracking_id,
+                "ses_message_id": message_id,
+            }
+        ),
+    )
 
-    :param queue_url: The URL of the queue
-    :param receipt_handle: The receipt handle of the message to delete
-    """
-    try:
-        sqs_client.delete_message(QueueUrl=queue_url, ReceiptHandle=receipt_handle)
-        logger.info("Deleted message from SQS: %s", receipt_handle)
-    except Exception as e:
-        logger.error("Error deleting message from SQS: %s", e)
-        raise
 
-
-def get_sqs_message(record: dict) -> dict:
-    """
-    Parse an SQS message from the record.
-
-    :param record: The SQS message record
-    :return: The parsed message body with receipt handle
-    """
-    body = json.loads(record["body"])
-    receipt_handle = record["receiptHandle"]
-    logger.info("Processing message with run_id: %s", body.get("run_id"))
-    body["receipt_handle"] = receipt_handle
-    return body
+def parse_send_result(body: dict) -> tuple[str, str | None]:
+    """A null SES ID is an explicit failure. A missing key is an invalid record."""
+    if (
+        set(body) != {"action", "tracking_id", "ses_message_id"}
+        or body["action"] != FINISH_ACTION
+        or not re.fullmatch("[0-9a-f]{32}", body["tracking_id"])
+        or (
+            body["ses_message_id"] is not None
+            and not re.fullmatch("[A-Za-z0-9-]{1,255}", body["ses_message_id"])
+        )
+    ):
+        raise ValueError("Invalid tracked send result")
+    return body["tracking_id"], body["ses_message_id"]

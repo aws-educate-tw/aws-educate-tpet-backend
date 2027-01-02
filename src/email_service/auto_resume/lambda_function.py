@@ -126,7 +126,7 @@ def lambda_handler(event: dict[str, Any], context) -> dict[str, Any]:
     :param context: Lambda context
     :return: {"statusCode": 200} in sync mode, {"batchItemFailures": [...]} in async mode
     """
-    logger.info("Lambda triggered with event: %s", event)
+    logger.info("Lambda invoked")
 
     if event.get("action") == "PREWARM":
         logger.info("Received a prewarm request. Skipping business logic.")

@@ -51,7 +51,12 @@ def prepare_email_item(run_id: str, email_data: dict, row_data: dict) -> dict:
     :return: Created email item dictionary
     """
     # Reuse RSVP-generated email_id when present to keep token linkage consistent.
-    email_id = row_data.get("email_id") or str(uuid.uuid4().hex)
+    email_id = (
+        row_data.get("email_id")
+        if email_data.get("run_type") == RunType.RSVP.value
+        else None
+    )
+    email_id = email_id or uuid.uuid4().hex
     row_data = convert_float_to_decimal(row_data)
     created_at = time_util.get_current_utc_time()
 
@@ -143,7 +148,7 @@ def build_recipient_list_from_sqs_message(sqs_message: dict) -> list[dict]:
         )
         spreadsheet_s3_object_key = spreadsheet_info["s3_object_key"]
         sheet_data, _ = read_sheet_data_from_s3(spreadsheet_s3_object_key)
-        logger.info("Read sheet data from S3: %s", sheet_data)
+        logger.info("Read %d spreadsheet rows", len(sheet_data))
         return sheet_data
     else:  # DIRECT mode
         sheet_data = []
@@ -153,7 +158,7 @@ def build_recipient_list_from_sqs_message(sqs_message: dict) -> list[dict]:
                 **recipient.get("template_variables", {}),
             }
             sheet_data.append(recipient_data)
-        logger.info("Processed direct recipients data: %s", sheet_data)
+        logger.info("Processed %d recipients", len(sheet_data))
         return sheet_data
 
 
@@ -171,7 +176,10 @@ def upsert_emails_and_enqueue_emails_to_send_email_sqs_queue(
     for row_index, row_data in enumerate(recipients_data):
         # Create and save email item
         email_item = prepare_email_item(sqs_message["run_id"], sqs_message, row_data)
-        if scheduled_at and not row_data.get("email_id"):
+        if scheduled_at and not (
+            sqs_message.get("run_type") == RunType.RSVP.value
+            and row_data.get("email_id")
+        ):
             # Reuse IDs on retry after a partially completed scheduled run.
             email_item["email_id"] = uuid.uuid5(
                 uuid.NAMESPACE_URL,
@@ -256,13 +264,12 @@ def process_rsvp_emails_and_update_spreadsheet(sqs_message: dict) -> list[dict]:
                 )
 
             logger.info(
-                "Imported participant: email=%s, participant_id=%s, email_id=%s",
-                email,
+                "Imported participant: participant_id=%s, email_id=%s",
                 participant_id,
                 email_id,
             )
-        except Exception as e:
-            logger.error("Failed to import participant %s: %s", email, e)
+        except Exception:
+            logger.error("Failed to import participant")
             raise
 
         # Generate JWT token
@@ -338,7 +345,7 @@ def lambda_handler(event, context):
     :param event: The event data from SQS
     :param context: The runtime information of the Lambda function
     """
-    logger.info("Lambda triggered with event: %s", event)
+    logger.info("Lambda invoked")
 
     if event.get("action") == "PREWARM":
         logger.info("Received a prewarm request. Skipping business logic.")

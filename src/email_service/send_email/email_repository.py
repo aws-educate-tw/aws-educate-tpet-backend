@@ -16,6 +16,45 @@ DATABASE_NAME = os.environ["DATABASE_NAME"]
 RDS_CLUSTER_ARN = os.environ["RDS_CLUSTER_ARN"]
 RDS_CLUSTER_MASTER_USER_SECRET_ARN = os.environ["RDS_CLUSTER_MASTER_USER_SECRET_ARN"]
 
+# Only the first delivery of this queue message may make an SES request.
+START_SEND_ATTEMPT = """
+INSERT INTO email_send_attempts (tracking_id, email_id, expires_at)
+SELECT :tracking_id, email_id, now() + make_interval(days => CAST(:days AS integer))
+FROM emails WHERE email_id = :email_id AND run_id = :run_id
+ON CONFLICT (tracking_id) DO NOTHING
+RETURNING tracking_id
+"""
+
+# A sender and an SES notification may race. The first to resolve this
+# attempt wins, and only the first result for the original email counts.
+FINISH_SEND_ATTEMPT = """
+WITH finished AS (
+    UPDATE email_send_attempts
+    SET state = :state, ses_message_id = :message_id
+    WHERE tracking_id = :tracking_id AND state = 'PENDING'
+    RETURNING email_id, state, attempted_at
+), changed AS (
+    UPDATE emails AS e
+    SET status = CASE WHEN f.state = 'ACCEPTED' THEN 'SUCCESS' ELSE 'FAILED' END,
+        sent_at = CASE WHEN f.state = 'ACCEPTED' THEN f.attempted_at END,
+        updated_at = now()
+    FROM finished AS f
+    WHERE e.email_id = f.email_id AND e.status IN ('PENDING', 'SCHEDULED')
+    RETURNING e.run_id, e.status
+)
+UPDATE runs AS r
+SET success_email_count = r.success_email_count + CASE WHEN c.status = 'SUCCESS' THEN 1 ELSE 0 END,
+    failed_email_count = r.failed_email_count + CASE WHEN c.status = 'FAILED' THEN 1 ELSE 0 END,
+    status = CASE
+        WHEN r.status <> 'SENDING' OR r.success_email_count + r.failed_email_count + 1 < r.expected_email_send_count
+            THEN r.status
+        WHEN c.status = 'FAILED' OR r.failed_email_count > 0 THEN 'FAILED'
+        ELSE 'SENT'
+    END
+FROM changed AS c
+WHERE r.run_id = c.run_id
+"""
+
 
 # Custom JSON encoder to handle Decimal types
 class DecimalEncoder(json.JSONEncoder):
@@ -227,6 +266,33 @@ class EmailRepository:
         ]
         self._execute(sql_string, sql_parameters)
 
+    def start_send_attempt(
+        self, run_id: str, email_id: str, days: int, tracking_id: str
+    ) -> bool:
+        """Reserve the send before SES can emit events or a duplicate can send."""
+        rows = self._execute(
+            START_SEND_ATTEMPT,
+            [
+                self._create_param("tracking_id", tracking_id),
+                self._create_param("email_id", email_id),
+                self._create_param("run_id", run_id),
+                self._create_param("days", days),
+            ],
+            fetch=True,
+        )
+        return bool(rows)
+
+    def finish_send_attempt(self, tracking_id: str, message_id: str | None) -> None:
+        """Resolve the attempt, email and run in one atomic statement."""
+        self._execute(
+            FINISH_SEND_ATTEMPT,
+            [
+                self._create_param("tracking_id", tracking_id),
+                self._create_param("state", "ACCEPTED" if message_id else "FAILED"),
+                self._create_param("message_id", message_id),
+            ],
+        )
+
     def update_email_status(self, run_id, email_id, status):
         """Update email status"""
         now = time_util.get_current_utc_time()
@@ -341,7 +407,7 @@ class EmailRepository:
         """Execute SQL query"""
         try:
             if os.getenv("DEBUG_SQL", "false").lower() == "true":
-                logger.debug("Executing SQL:\n%s\nParams:\n%s", sql, parameters)
+                logger.debug("Executing SQL:\n%s", sql)
 
             response = self._rds_data.execute_statement(
                 resourceArn=self._resource_arn,
@@ -364,9 +430,7 @@ class EmailRepository:
                 for row in response["records"]
             ]
         except Exception as e:
-            logger.error(
-                "SQL execution failed: %s\nSQL: %s\nParams: %s", e, sql, parameters
-            )
+            logger.error("SQL execution failed (%s)", type(e).__name__)
             raise EmailRepositoryError(
                 "SQL execution failed", sql, parameters, e
             ) from e

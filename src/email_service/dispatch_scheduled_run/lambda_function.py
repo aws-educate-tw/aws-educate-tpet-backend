@@ -215,7 +215,7 @@ def lambda_handler(event: dict[str, Any], context) -> dict[str, Any]:
     :param context: Lambda context
     :return: Response with status code and body
     """
-    logger.info("Lambda triggered with event: %s", event)
+    logger.info("Lambda invoked")
 
     if event.get("action") == "PREWARM":
         logger.info("Received a prewarm request. Skipping business logic.")

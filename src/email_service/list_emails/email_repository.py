@@ -1,7 +1,8 @@
 import json
 import logging
 import os
-from decimal import Decimal  # Added import
+from decimal import Decimal
+from enum import StrEnum
 
 import boto3
 import time_util
@@ -15,6 +16,45 @@ TIMESTAMP_COLUMNS = {"created_at", "sent_at", "updated_at"}
 DATABASE_NAME = os.environ["DATABASE_NAME"]
 RDS_CLUSTER_ARN = os.environ["RDS_CLUSTER_ARN"]
 RDS_CLUSTER_MASTER_USER_SECRET_ARN = os.environ["RDS_CLUSTER_MASTER_USER_SECRET_ARN"]
+
+
+class OpenTrackingStatus(StrEnum):
+    DETECTED = "DETECTED"
+    NO_SIGNAL = "NO_SIGNAL"
+    NOT_TRACKED = "NOT_TRACKED"
+    ENDED = "ENDED"
+    FAILED = "FAILED"
+    PENDING = "PENDING"
+    EXPIRED = "EXPIRED"
+
+
+def empty_attempt(status: OpenTrackingStatus):
+    return {
+        "status": status,
+        "attempted_at": None,
+        "first_opened_at": None,
+        "last_opened_at": None,
+        "open_count": None,
+    }
+
+
+# One row per actual send, independent of recipient filters and pagination.
+OPEN_SUMMARY = """
+    WITH attempts AS (
+        SELECT a.tracking_id,
+            bool_or(v.event_type = 'email.delivery') AS delivered,
+            bool_or(v.event_type = 'email.open') AS opened
+        FROM emails e
+        JOIN email_send_attempts a USING (email_id)
+        JOIN email_tracking_events v USING (tracking_id)
+        WHERE e.run_id = :run_id AND a.expires_at > now()
+          AND a.state = 'ACCEPTED'
+        GROUP BY a.tracking_id
+    )
+    SELECT count(*) AS delivered_count,
+           count(*) FILTER (WHERE opened) AS opened_count
+    FROM attempts WHERE delivered
+"""
 
 
 # Custom JSON encoder to handle Decimal types
@@ -43,7 +83,7 @@ def parse_field(col_name, field):
     if "stringValue" in field:
         value = field["stringValue"]
         # Handle JSONB type
-        if col_name in JSONB_COLUMNS:
+        if col_name in JSONB_COLUMNS or col_name == "open_tracking":
             try:
                 return json.loads(value)
             except json.JSONDecodeError:
@@ -102,7 +142,28 @@ class EmailRepository:
         self._resource_arn = RDS_CLUSTER_ARN
         self._secret_arn = RDS_CLUSTER_MASTER_USER_SECRET_ARN
 
-    def list_emails(self, filter_criteria_dict):
+    def tracking_owner(self, run_id):
+        """Return the owner row only for runs that require private tracking access."""
+        rows = self._execute(
+            "SELECT sender_id FROM runs WHERE run_id = :run_id AND track_opens",
+            [self._create_param("run_id", run_id)],
+            fetch=True,
+        )
+        return rows[0] if rows else None
+
+    def open_summary(self, run_id):
+        counts = self._execute(
+            OPEN_SUMMARY, [self._create_param("run_id", run_id)], fetch=True
+        )[0]
+        delivered = counts["delivered_count"]
+        return {
+            **counts,
+            "unique_open_rate": counts["opened_count"] / delivered
+            if delivered
+            else None,
+        }
+
+    def list_emails(self, filter_criteria_dict, *, include_tracking=False):
         """Get email list"""
         # Build base SQL
         sql_string = "SELECT * FROM emails WHERE 1=1 "
@@ -128,9 +189,48 @@ class EmailRepository:
             pagination_criteria_dict=filter_criteria_dict,
         )
 
-        # Execute query
+        # Apply pagination first. Tracking identifiers never leave the database.
+        if include_tracking:
+            sql_string = f"""
+                SELECT page.*, (
+                    SELECT json_agg(json_build_object(
+                        'status', CASE
+                            WHEN a.expires_at <= now() THEN '{OpenTrackingStatus.EXPIRED}'
+                            WHEN opens.first_at IS NOT NULL THEN '{OpenTrackingStatus.DETECTED}'
+                            WHEN a.state = 'FAILED' THEN '{OpenTrackingStatus.FAILED}'
+                            WHEN a.state = 'PENDING' THEN '{OpenTrackingStatus.PENDING}'
+                            WHEN a.attempted_at + interval '60 days' <= now() THEN '{OpenTrackingStatus.ENDED}'
+                            ELSE '{OpenTrackingStatus.NO_SIGNAL}' END,
+                        'attempted_at', CASE WHEN a.expires_at > now() THEN a.attempted_at END,
+                        'first_opened_at', CASE WHEN a.expires_at > now() THEN opens.first_at END,
+                        'last_opened_at', CASE WHEN a.expires_at > now() THEN opens.last_at END,
+                        'open_count', CASE WHEN a.expires_at > now() AND a.state = 'ACCEPTED'
+                                           THEN opens.total END
+                    ) ORDER BY a.attempted_at, a.tracking_id)
+                    FROM email_send_attempts a
+                    CROSS JOIN LATERAL (
+                        SELECT min(occurred_at) AS first_at, max(occurred_at) AS last_at,
+                               count(*) AS total
+                        FROM email_tracking_events
+                        WHERE tracking_id = a.tracking_id AND event_type = 'email.open'
+                    ) opens
+                    WHERE a.email_id = page.email_id
+                ) AS open_tracking
+                FROM ({sql_string}) page
+                ORDER BY page.{sort_by} {sort_order}, page.email_id {sort_order}
+            """
         emails = self._execute(sql_string, sql_parameters_list, fetch=True)
-
+        for email in emails:
+            expired = email.pop("tracking_expired", False)
+            attempts = email.get("open_tracking") or []
+            if expired and include_tracking:
+                attempts.insert(0, empty_attempt(OpenTrackingStatus.EXPIRED))
+            if not attempts:
+                state = OpenTrackingStatus.NOT_TRACKED
+                if include_tracking and email["status"] in {"FAILED", "PENDING"}:
+                    state = OpenTrackingStatus(email["status"])
+                attempts = [empty_attempt(state)]
+            email["open_tracking"] = attempts
         return emails
 
     def count_emails(self, filter_criteria_dict):
@@ -267,6 +367,7 @@ class EmailRepository:
                 key
                 not in (
                     "page",
+                    "offset",
                     "limit",
                     "sort_by",
                     "sort_order",
@@ -293,7 +394,7 @@ class EmailRepository:
         current_sql_string = sql_string_in
         limit = int(pagination_criteria_dict.get("limit", 10))
         page = int(pagination_criteria_dict.get("page", 1))
-        offset = (page - 1) * limit
+        offset = pagination_criteria_dict.get("offset", (page - 1) * limit)
 
         current_sql_string += " LIMIT :limit OFFSET :offset"
         sql_parameters_list_out.append({"name": "limit", "value": {"longValue": limit}})
@@ -342,7 +443,7 @@ class EmailRepository:
         """Execute SQL query"""
         try:
             if os.getenv("DEBUG_SQL", "false").lower() == "true":
-                logger.debug("Executing SQL:\n%s\nParams:\n%s", sql, parameters)
+                logger.debug("Executing SQL: %s", sql)
 
             response = self._rds_data.execute_statement(
                 resourceArn=self._resource_arn,
@@ -365,9 +466,7 @@ class EmailRepository:
                 for row in response["records"]
             ]
         except Exception as e:
-            logger.error(
-                "SQL execution failed: %s\nSQL: %s\nParams: %s", e, sql, parameters
-            )
+            logger.error("Email history query failed")
             raise EmailRepositoryError(
                 "SQL execution failed", sql, parameters, e
             ) from e

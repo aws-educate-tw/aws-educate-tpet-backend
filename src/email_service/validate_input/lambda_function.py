@@ -683,6 +683,28 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         bcc = body.get("bcc", [])
         scheduled_at = body.get("scheduled_at")
 
+        track_opens = body.get("track_opens", False)
+        if not isinstance(track_opens, bool):
+            raise ValidationError("track_opens must be a boolean")
+        if track_opens:
+            if os.getenv("OPEN_TRACKING_ENABLED") != "true":
+                raise ValidationError("Open tracking is disabled")
+            if run_type not in (RunType.EMAIL.value, RunType.RSVP.value) or cc or bcc:
+                raise ValidationError(
+                    "Open tracking requires an email or RSVP run without CC or BCC"
+                )
+            if not current_user_util.get_current_user_info().get("user_id"):
+                return error_responder.create_error_response(
+                    403, "Missing sender identity"
+                )
+            if ENVIRONMENT == "preview" and (
+                run_type != RunType.EMAIL.value
+                or recipient_source != RecipientSource.SPREADSHEET.value
+            ):
+                raise ValidationError(
+                    "Preview tracking requires an email spreadsheet for your own account."
+                )
+
         # Initialize error collector
         error_collector = ValidationErrorCollector()
         validate_attachment_file_ids(attachment_file_ids, error_collector)
@@ -877,8 +899,8 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
 
                 try:
                     rsvp_service = RSVPService()
-                    campaign_info = rsvp_service.verify_campaign(campaign_id)
-                    logger.info("Campaign verified: %s", campaign_info)
+                    rsvp_service.verify_campaign(campaign_id)
+                    logger.info("Campaign verified")
                 except requests.exceptions.HTTPError as e:
                     logger.error("Campaign verification failed: %s", e)
                     if e.response.status_code == 404:
@@ -926,6 +948,21 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                         spreadsheet_file_id, access_token, error_collector
                     )
                 )
+                if track_opens and ENVIRONMENT == "preview":
+                    mailbox = current_user_util.get_current_user_info().get("email")
+                    if (
+                        not isinstance(mailbox, str)
+                        or not mailbox
+                        or not rows
+                        or any(
+                            not isinstance(row.get("Email"), str)
+                            or row["Email"].casefold() != mailbox.casefold()
+                            for row in rows
+                        )
+                    ):
+                        raise ValidationError(
+                            "Preview tracking is limited to your signed-in email address."
+                        )
                 if template_content:
                     validate_template_variables(
                         template_content,
@@ -982,6 +1019,7 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
             "recipient_source": recipient_source,
             "run_type": run_type,
             "run_id": run_id,
+            "track_opens": track_opens,
             "template_file_id": template_file_id,
             "spreadsheet_file_id": (
                 spreadsheet_file_id
@@ -1063,7 +1101,7 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
                     "AUTO_RESUMER_SQS_QUEUE_URL environment variable not set."
                 )
             send_message_to_queue(AUTO_RESUMER_SQS_QUEUE_URL, message_body)
-            logger.info("Message sent to SQS: %s", message_body)
+            logger.info("Queued email run %s", run_id)
         except (ClientError, ValueError) as e:
             logger.error("Failed to send message to SQS: %s", e)
             return error_responder.create_error_response(
@@ -1086,13 +1124,7 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
         }
 
     except ValidationError as e:
-        logger.error(
-            "Validation error - Request ID: %s, Error code: %s, Message: %s, Details: %s",
-            aws_request_id,
-            e.error_code,
-            e.message,
-            e.details,
-        )
+        logger.error("Validation error %s, request %s", e.error_code, aws_request_id)
         return error_responder.create_error_response(
             400, e.message, e.error_code, e.details
         )

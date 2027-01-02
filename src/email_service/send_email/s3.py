@@ -20,10 +20,9 @@ def read_html_template_file_from_s3(bucket, template_file_s3_key):
     try:
         request = s3.get_object(Bucket=bucket, Key=template_file_s3_key)
         template_content = request["Body"].read().decode("utf-8")
-        logger.info("Fetched template content from S3 key: %s", template_file_s3_key)
         return template_content
     except Exception as e:
-        logger.error("Error in get_template: %s", e)
+        logger.error("Error in get_template (%s)", type(e).__name__)
         raise
 
 
@@ -53,10 +52,9 @@ def read_file_from_s3(bucket_name, s3_key):
     try:
         response = s3.get_object(Bucket=bucket_name, Key=s3_key)
         file_content = response["Body"].read()
-        logger.info("Successfully read file from S3: %s", s3_key)
         return file_content
     except Exception as e:
-        logger.error("Error reading file from S3: %s", e)
+        logger.error("Error reading file from S3 (%s)", type(e).__name__)
         raise
 
 

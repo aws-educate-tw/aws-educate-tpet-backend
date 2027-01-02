@@ -8,6 +8,8 @@ import boto3
 from botocore.exceptions import ClientError
 from email_repository import EmailRepository
 
+from auth_service import AuthService
+
 # Removed EmailServicePaginationStateRepository, decode_key, encode_key, get_current_utc_time
 
 # Configure logging
@@ -56,8 +58,21 @@ def extract_query_params(event: dict[str, any]) -> dict[str, any]:
             if limit <= 0 or limit > 5000:
                 raise ValueError("'limit' must be between 1 and 5000, or 'ALL'.")
         page = int(query_params.get("page", 1))
+        if page < 1 and limit != "ALL":
+            raise ValueError("Invalid page")
         status = query_params.get("status", None)
         sort_by = query_params.get("sort_by", "created_at")
+        if sort_by not in {
+            "created_at",
+            "updated_at",
+            "sent_at",
+            "status",
+            "recipient_name",
+            "recipient_email",
+            "email_id",
+            "subject",
+        }:
+            raise ValueError("Invalid email sort field")
         sort_order = query_params.get("sort_order", "DESC").upper()
         if sort_order not in ["ASC", "DESC"]:
             sort_order = "DESC"
@@ -133,7 +148,24 @@ def lambda_handler(event: dict[str, any], context: object) -> dict[str, any]:
             }
 
         email_repo = EmailRepository()
+        owner = email_repo.tracking_owner(run_id)
+        if owner is not None:
+            headers = event.get("headers") or {}
+            auth = headers.get("authorization") or headers.get("Authorization") or ""
+            if not auth.startswith("Bearer ") or not auth[7:].strip():
+                return {
+                    "statusCode": 401,
+                    "body": json.dumps({"message": "Authentication required"}),
+                }
+            # Use the same verified identity used to create this run. Never trust a query parameter.
+            user = AuthService().get_me(auth[7:])
+            if not owner["sender_id"] or user.get("user_id") != owner["sender_id"]:
+                return {
+                    "statusCode": 403,
+                    "body": json.dumps({"message": "Access denied"}),
+                }
 
+        summary = email_repo.open_summary(run_id) if owner is not None else None
         filter_criteria = {
             "run_id": run_id,  # run_id is now mandatory
             "page": page,
@@ -161,7 +193,9 @@ def lambda_handler(event: dict[str, any], context: object) -> dict[str, any]:
 
         # If requested limit is small, use it directly
         if requested_limit <= RDS_DATA_API_SAFE_BATCH_SIZE:
-            emails = email_repo.list_emails(filter_criteria)
+            emails = email_repo.list_emails(
+                filter_criteria, include_tracking=owner is not None
+            )
             # Handle potential None return from list_emails
             if emails is None:
                 emails = []
@@ -186,23 +220,21 @@ def lambda_handler(event: dict[str, any], context: object) -> dict[str, any]:
                 # Calculate current batch size
                 current_batch_size = min(RDS_DATA_API_SAFE_BATCH_SIZE, remaining_items)
 
-                # Calculate current page for this batch based on current_offset
-                current_page = (current_offset // current_batch_size) + 1
-
                 # Create batch filter criteria
                 batch_filter_criteria = filter_criteria.copy()
                 batch_filter_criteria["limit"] = current_batch_size
-                batch_filter_criteria["page"] = current_page
+                batch_filter_criteria["offset"] = current_offset
 
                 logger.info(
-                    "Fetching batch: page=%d, limit=%d, offset=%d",
-                    current_page,
+                    "Fetching batch: limit=%d, offset=%d",
                     current_batch_size,
                     current_offset,
                 )
 
                 # Fetch current batch
-                batch_emails = email_repo.list_emails(batch_filter_criteria)
+                batch_emails = email_repo.list_emails(
+                    batch_filter_criteria, include_tracking=owner is not None
+                )
 
                 # Handle potential None return from list_emails
                 if batch_emails is None:
@@ -254,7 +286,7 @@ def lambda_handler(event: dict[str, any], context: object) -> dict[str, any]:
             "statusCode": 500,  # Changed to 500 for server-side errors
             "body": json.dumps(
                 {
-                    "message": f"Error querying emails: {e} Request Id: {aws_request_id}",
+                    "message": f"Error querying emails. Request Id: {aws_request_id}",
                 }
             ),
         }
@@ -264,7 +296,7 @@ def lambda_handler(event: dict[str, any], context: object) -> dict[str, any]:
             "statusCode": 500,  # Changed to 500
             "body": json.dumps(
                 {
-                    "message": f"An unexpected error occurred: {e} Request Id: {aws_request_id}",
+                    "message": f"An unexpected error occurred. Request Id: {aws_request_id}",
                 }
             ),
         }
@@ -295,6 +327,7 @@ def lambda_handler(event: dict[str, any], context: object) -> dict[str, any]:
 
     result = {
         "data": processed_emails,
+        "open_summary": summary,
         "pagination": {
             "page": page,
             "limit": limit,

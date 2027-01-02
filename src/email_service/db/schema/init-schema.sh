@@ -19,7 +19,7 @@ SQL_FILE="init-schema.sql"
 sed -i '' 's/\r$//' "$SQL_FILE" 2>/dev/null || true
 
 # 2) Flatten all newlines into a single space for consistent splitting.
-sql=$(tr '\n' ' ' < "$SQL_FILE")
+sql=$(sed 's/--.*$//' "$SQL_FILE" | tr '\n' ' ')
 
 # 3) Split on semicolons.
 IFS=';' read -ra statements <<< "$sql"

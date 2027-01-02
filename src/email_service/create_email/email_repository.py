@@ -339,7 +339,7 @@ class EmailRepository:
         """Execute SQL query"""
         try:
             if os.getenv("DEBUG_SQL", "false").lower() == "true":
-                logger.debug("Executing SQL:\n%s\nParams:\n%s", sql, parameters)
+                logger.debug("Executing SQL: %s", sql)
 
             response = self._rds_data.execute_statement(
                 resourceArn=self._resource_arn,
@@ -362,9 +362,7 @@ class EmailRepository:
                 for row in response["records"]
             ]
         except Exception as e:
-            logger.error(
-                "SQL execution failed: %s\nSQL: %s\nParams: %s", e, sql, parameters
-            )
+            logger.error("SQL execution failed (%s)", type(e).__name__)
             raise EmailRepositoryError(
                 "SQL execution failed", sql, parameters, e
             ) from e
