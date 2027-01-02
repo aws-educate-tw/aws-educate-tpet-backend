@@ -27,6 +27,18 @@ ALLOWED_ORIGINS = [
 email_service = EmailService()
 
 
+def login_failure(origin, message):
+    return {
+        "statusCode": 400,
+        "headers": {
+            "Content-Type": "application/json",
+            "Access-Control-Allow-Origin": origin,
+            "Access-Control-Allow-Credentials": "true",
+        },
+        "body": json.dumps({"message": message}),
+    }
+
+
 def lambda_handler(event, context):
     """
     AWS Lambda handler function to authenticate a user with Cognito.
@@ -65,6 +77,12 @@ def lambda_handler(event, context):
 
         # Parse the request body
         body = json.loads(event["body"])
+        if ENVIRONMENT == "dev" and (
+            not isinstance(body, dict)
+            or not isinstance(body.get("account"), str)
+            or not isinstance(body.get("password"), str)
+        ):
+            return login_failure(origin, "Invalid sign-in request.")
 
         # Initiate authentication with Cognito
         response = client.initiate_auth(
@@ -91,6 +109,12 @@ def lambda_handler(event, context):
                     }
                 ),
             }
+
+        # Only managed login can finish MFA on the dev website.
+        if ENVIRONMENT == "dev" and response.get("ChallengeName"):
+            return login_failure(
+                origin, "Additional verification required. Use Continue with TPET."
+            )
 
         # Extract access token from the response
         access_token = response["AuthenticationResult"]["AccessToken"]
@@ -129,38 +153,18 @@ def lambda_handler(event, context):
             ),
         }
     except ClientError as e:
-        # Handle Cognito client errors
         logger.error("Cognito sign-in failed")
-        return {
-            "statusCode": 400,
-            "headers": {
-                "Content-Type": "application/json",
-                "Access-Control-Allow-Origin": origin,
-                "Access-Control-Allow-Credentials": "true",
-            },
-            "body": json.dumps({"message": e.response["Error"]["Message"]}),
-        }
+        if ENVIRONMENT != "dev":
+            return login_failure(origin, e.response["Error"]["Message"])
+        # The password form uses this exact message to show its reset step.
+        if e.response.get("Error", {}).get("Code") == "PasswordResetRequiredException":
+            return login_failure(origin, "Password reset required for the user")
+        return login_failure(origin, "The username or password is incorrect.")
     except json.JSONDecodeError:
-        # Handle JSON decoding errors
         logger.error("Invalid sign-in request format")
-        return {
-            "statusCode": 400,
-            "headers": {
-                "Content-Type": "application/json",
-                "Access-Control-Allow-Origin": origin,
-                "Access-Control-Allow-Credentials": "true",
-            },
-            "body": json.dumps({"message": "Invalid JSON format in request body"}),
-        }
+        return login_failure(origin, "Invalid JSON format in request body")
     except ValueError as e:
-        # Handle missing body error
         logger.error("Invalid sign-in request")
-        return {
-            "statusCode": 400,
-            "headers": {
-                "Content-Type": "application/json",
-                "Access-Control-Allow-Origin": origin,
-                "Access-Control-Allow-Credentials": "true",
-            },
-            "body": json.dumps({"message": str(e)}),
-        }
+        return login_failure(
+            origin, "Invalid sign-in request." if ENVIRONMENT == "dev" else str(e)
+        )
