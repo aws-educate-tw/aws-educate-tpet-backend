@@ -7,9 +7,10 @@ import re
 import secrets
 import time
 
-import login_rate_limit
 import shared
 from botocore.exceptions import ClientError
+
+import login_rate_limit
 
 # Allow for both Cognito calls and normal trigger startup on failed verification.
 VERIFY_FAILURE_FLOOR_SECONDS = 5.0
