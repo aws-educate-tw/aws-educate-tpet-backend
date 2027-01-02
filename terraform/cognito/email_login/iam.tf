@@ -43,12 +43,12 @@ resource "aws_iam_role_policy" "login" {
       {
         Effect   = "Allow"
         Action   = "dynamodb:UpdateItem"
-        Resource = "arn:aws:dynamodb:us-east-1:${local.account}:table/${local.rate_table}"
+        Resource = data.aws_dynamodb_table.login_rate_limit.arn
       },
       {
         Effect   = "Allow"
         Action   = "ssm:GetParameter"
-        Resource = "arn:aws:ssm:us-east-1:${local.account}:parameter${local.rate_key}"
+        Resource = data.aws_ssm_parameter.login_rate_key.arn
       },
       {
         Effect   = "Allow"

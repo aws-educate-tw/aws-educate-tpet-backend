@@ -50,7 +50,7 @@ To stop email sign-in, set `email_login_enabled=false` in a new dev plan and rem
 
 ## Dev IP limits (SCRUM-809)
 
-The password and email handlers share `src/login_rate_limit.py` and a dev-only DynamoDB table, `login_rate_limit`. Deploy the auth service resources first. Run `python scripts/bootstrap_login_limit_key.py` from the backend root with the dev account, then check both roles can update this table and read only the designated signing parameter for this feature. Rebuild the email ZIP before planning. Both handlers depend on the same module and key.
+The password and email handlers share `src/login_rate_limit.py` and a dev-only DynamoDB table, `login_rate_limit`. Run `python scripts/bootstrap_login_limit_key.py` from the backend root with the dev account and deploy the auth-service table from [#293](https://github.com/aws-educate-tw/aws-educate-tpet-backend/pull/293) first. Terraform checks the live table schema and the parameter type without decrypting the key. Check both roles can update this table and read only the designated signing parameter for this feature. Rebuild the email ZIP before planning. Both handlers depend on the same module and key.
 
 The handlers count incoming POST requests before validating credentials or sending mail. Each UTC minute allows 30 password submissions, 10 email requests and 30 combined link previews and verifications per source. A conditional DynamoDB update enforces the cap. The minute is part of the key, so delayed TTL deletion cannot extend the limit. A full bucket returns 429 with the seconds remaining in `Retry-After`. Failure to obtain a source or use the counter returns 503. Monitor these responses before expanding beyond dev.
 

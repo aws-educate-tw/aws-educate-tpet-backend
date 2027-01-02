@@ -1,7 +1,26 @@
+# Plan against the actual auth-service dependencies before switching the HTTP handler.
+data "aws_dynamodb_table" "login_rate_limit" {
+  name = "login_rate_limit"
+  lifecycle {
+    postcondition {
+      condition     = self.hash_key == "pk" && (self.range_key == null || self.range_key == "") && one(self.ttl).enabled && one(self.ttl).attribute_name == "ttl"
+      error_message = "Deploy the dev auth-service counter table with only the pk partition key first."
+    }
+  }
+}
+
+data "aws_ssm_parameter" "login_rate_key" {
+  name            = "/tpet/dev/login-rate-limit/key"
+  with_decryption = false
+  lifecycle {
+    postcondition {
+      condition     = self.type == "SecureString"
+      error_message = "Run scripts/bootstrap_login_limit_key.py in the dev account first."
+    }
+  }
+}
+
 locals {
-  # The auth service owns the dev counter table. Keep it separate from OTP data.
-  rate_table = "login_rate_limit"
-  rate_key   = "/tpet/dev/login-rate-limit/key"
   functions = {
     api     = { timeout = 28, memory = 256 }
     trigger = { timeout = 5, memory = 512 }
@@ -23,8 +42,8 @@ resource "aws_lambda_function" "login" {
   environment {
     variables = merge(local.environment, each.key == "api" ? {
       LOGIN_ORIGIN     = var.origin
-      LOGIN_RATE_TABLE = local.rate_table
-      LOGIN_RATE_KEY   = local.rate_key
+      LOGIN_RATE_TABLE = data.aws_dynamodb_table.login_rate_limit.name
+      LOGIN_RATE_KEY   = data.aws_ssm_parameter.login_rate_key.name
       SENDER           = local.sender
       SES_REGION       = "ap-northeast-1"
       } : {}, each.key == "trigger" && var.outline_client_id != "" ? {
