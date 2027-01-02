@@ -67,3 +67,21 @@ resource "aws_dynamodb_table" "user" {
     Name = "user"
   }
 }
+
+# Both dev login handlers update only their own short-lived counters.
+resource "aws_dynamodb_table" "login_rate_limit" {
+  count        = var.environment == "dev" ? 1 : 0
+  name         = "login_rate_limit"
+  billing_mode = "PAY_PER_REQUEST"
+  hash_key     = "pk"
+
+  attribute {
+    name = "pk"
+    type = "S"
+  }
+
+  ttl {
+    attribute_name = "ttl"
+    enabled        = true
+  }
+}

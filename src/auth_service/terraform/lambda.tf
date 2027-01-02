@@ -129,6 +129,15 @@ module "health_check_docker_image" {
 ####################################
 ####################################
 
+data "aws_ec2_managed_prefix_list" "cloudfront" {
+  count = var.environment == "dev" ? 1 : 0
+  name  = "com.amazonaws.global.cloudfront.origin-facing"
+}
+
+locals {
+  login_rate_key = "/tpet/dev/login-rate-limit/key"
+}
+
 module "login_lambda" {
   source  = "terraform-aws-modules/lambda/aws"
   version = "7.7.0"
@@ -148,13 +157,17 @@ module "login_lambda" {
   publish = true # Whether to publish creation/change as new Lambda Function Version.
 
 
-  environment_variables = {
+  environment_variables = merge({
     "ENVIRONMENT"       = var.environment,
     "SERVICE"           = var.service_underscore
     "DYNAMODB_TABLE"    = var.dynamodb_table
     "COGNITO_CLIENT_ID" = data.aws_ssm_parameter.aws_educate_tpet_cognito_client_id.value
     "DOMAIN_NAME"       = var.domain_name
-  }
+    }, var.environment == "dev" ? {
+    LOGIN_RATE_TABLE   = aws_dynamodb_table.login_rate_limit[0].name
+    LOGIN_RATE_KEY     = local.login_rate_key
+    CLOUDFRONT_ORIGINS = join(",", sort([for e in data.aws_ec2_managed_prefix_list.cloudfront[0].entries : e.cidr]))
+  } : {})
 
   allowed_triggers = {
     AllowExecutionFromAPIGateway = {
@@ -171,7 +184,7 @@ module "login_lambda" {
   ######################
 
   attach_policy_statements = true
-  policy_statements = {
+  policy_statements = merge({
     dynamodb_crud = {
       effect = "Allow",
       actions = [
@@ -188,7 +201,18 @@ module "login_lambda" {
         "arn:aws:dynamodb:${var.aws_region}:${data.aws_caller_identity.this.account_id}:table/${var.dynamodb_table}"
       ]
     }
-  }
+    }, var.environment == "dev" ? {
+    login_rate_limit = {
+      effect    = "Allow"
+      actions   = ["dynamodb:UpdateItem"]
+      resources = [aws_dynamodb_table.login_rate_limit[0].arn]
+    }
+    login_rate_key = {
+      effect    = "Allow"
+      actions   = ["ssm:GetParameter"]
+      resources = ["arn:aws:ssm:${var.aws_region}:${data.aws_caller_identity.this.account_id}:parameter${local.login_rate_key}"]
+    }
+  } : {})
 }
 
 module "login_docker_image" {
@@ -219,10 +243,11 @@ module "login_docker_image" {
     ]
   })
 
-  # docker_file_path = "${local.source_path}/path/to/Dockerfile" # set `docker_file_path` If your Dockerfile is not in `source_path`
-  source_path = "${local.source_path}/login/" # Remember to change
+  source_path      = abspath("${local.source_path}/..")
+  docker_file_path = "auth_service/login/Dockerfile"
   triggers = {
     dir_sha = local.dir_sha
+    limiter = filesha256("${local.source_path}/../login_rate_limit.py")
   }
 
 }

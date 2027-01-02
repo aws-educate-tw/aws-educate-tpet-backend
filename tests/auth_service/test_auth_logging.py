@@ -14,7 +14,15 @@ ROOT = Path(__file__).resolve().parents[2] / "src" / "auth_service"
 
 
 @pytest.fixture
-def login(monkeypatch, caplog):
+def limiter(monkeypatch):
+    monkeypatch.syspath_prepend(str(ROOT.parent))
+    guard = Mock(return_value=None)
+    monkeypatch.setattr("login_rate_limit.guard", guard)
+    return guard
+
+
+@pytest.fixture
+def login(monkeypatch, caplog, limiter):
     caplog.set_level(logging.INFO)
     monkeypatch.setenv("ENVIRONMENT", "dev")
     client = Mock()
@@ -23,6 +31,7 @@ def login(monkeypatch, caplog):
     event = {
         "httpMethod": "POST",
         "headers": {"origin": "http://localhost:3000"},
+        "requestContext": {"identity": {"sourceIp": "192.0.2.1"}},
         "body": json.dumps({"account": "fixture-user", "password": "fixture-password"}),
     }
     return (
@@ -32,15 +41,60 @@ def login(monkeypatch, caplog):
     )
 
 
-def test_password_and_provider_response_stay_out_of_logs(login, caplog):
+def test_password_and_provider_response_stay_out_of_logs(login, caplog, limiter):
     handler, client, event = login
     client.initiate_auth.return_value = {
         "AuthenticationResult": {"AccessToken": "fixture-access-token"}
     }
     result = handler(event, None)
+    limiter.assert_called_once_with(event, "password")
     assert result["statusCode"] == 200
     assert json.loads(result["body"])["access_token"] == "fixture-access-token"
     assert "fixture-" not in caplog.text
+
+
+@pytest.mark.parametrize("status", [429, 503])
+def test_dev_guard_response_precedes_parsing_and_auth(login, limiter, status):
+    handler, client, event = login
+    event["body"] = "{"
+    limiter.return_value = {
+        "statusCode": status,
+        "headers": {"Retry-After": "21"},
+        "body": "{}",
+    }
+    result = handler(event, None)
+    limiter.assert_called_once_with(event, "password")
+    assert result["statusCode"] == status
+    assert result["headers"] == {
+        "Retry-After": "21",
+        "Access-Control-Allow-Origin": event["headers"]["origin"],
+        "Access-Control-Allow-Credentials": "true",
+    }
+    client.initiate_auth.assert_not_called()
+
+
+def test_only_direct_service_refresh_skips_limit(login, limiter):
+    handler, client, event = login
+    event["headers"] = {"Content-Type": "application/json"}
+    event["requestContext"] = {"http": {"method": "POST"}}
+    client.initiate_auth.return_value = {
+        "AuthenticationResult": {"AccessToken": "fixture-access-token"}
+    }
+    assert handler(event, None)["statusCode"] == 200
+    limiter.assert_not_called()
+    event["requestContext"]["apiId"] = "gateway"
+    limiter.return_value = {"statusCode": 429, "headers": {}, "body": "{}"}
+    assert handler(event, None)["statusCode"] == 429
+    limiter.assert_called_once_with(event, "password")
+    client.initiate_auth.assert_called_once()
+
+
+def test_prewarm_and_preflight_skip_limit(login, limiter):
+    handler, client, event = login
+    assert handler({"action": "PREWARM"}, None)["statusCode"] == 200
+    assert handler({**event, "httpMethod": "OPTIONS"}, None)["statusCode"] == 200
+    limiter.assert_not_called()
+    client.initiate_auth.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -134,15 +188,19 @@ def test_dev_malformed_payload_never_reaches_cognito(login, caplog):
     assert "fixture-" not in caplog.text
 
 
-def test_non_dev_error_contract_unchanged(login, monkeypatch, caplog):
+@pytest.mark.parametrize("environment", ["preview", "prod", "local-dev"])
+def test_non_dev_error_contract_unchanged(
+    login, monkeypatch, caplog, limiter, environment
+):
     _, client, event = login
-    monkeypatch.setenv("ENVIRONMENT", "prod")
+    monkeypatch.setenv("ENVIRONMENT", environment)
     handler = runpy.run_path(str(ROOT / "login/lambda_function.py"))["lambda_handler"]
     client.initiate_auth.side_effect = ClientError(
         {"Error": {"Code": "NotAuthorizedException", "Message": "fixture-error"}},
         "InitiateAuth",
     )
     result = handler(event, None)
+    limiter.assert_not_called()
     assert result["statusCode"] == 400
     assert json.loads(result["body"]) == {"message": "fixture-error"}
     assert "fixture-" not in caplog.text

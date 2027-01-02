@@ -6,6 +6,7 @@ import boto3
 from botocore.exceptions import ClientError
 
 from email_service import EmailService
+from login_rate_limit import guard
 
 # Initialize logger
 logger = logging.getLogger()
@@ -25,6 +26,17 @@ ALLOWED_ORIGINS = [
 ]
 
 email_service = EmailService()
+
+
+def is_service_refresh(event):
+    # The scheduled refresh Lambda invokes this function directly with IAM.
+    # Gateway requests always have additional routing and identity metadata.
+    return (
+        event.keys() == {"headers", "httpMethod", "body", "requestContext"}
+        and event["httpMethod"] == "POST"
+        and event["headers"] == {"Content-Type": "application/json"}
+        and event["requestContext"] == {"http": {"method": "POST"}}
+    )
 
 
 def login_failure(origin, message):
@@ -70,6 +82,18 @@ def lambda_handler(event, context):
                 },
                 "body": "",
             }
+
+        if ENVIRONMENT == "dev" and not is_service_refresh(event):
+            limited = guard(event, "password")
+            if limited is not None:
+                if origin:
+                    limited["headers"].update(
+                        {
+                            "Access-Control-Allow-Origin": origin,
+                            "Access-Control-Allow-Credentials": "true",
+                        }
+                    )
+                return limited
 
         # Check if the body exists
         if event.get("body") is None:

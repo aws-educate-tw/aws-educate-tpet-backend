@@ -1,0 +1,4 @@
+**
+!login_rate_limit.py
+!auth_service/login/*.py
+!auth_service/login/requirements.txt
