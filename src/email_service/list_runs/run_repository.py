@@ -316,6 +316,35 @@ class RunRepository:
         # Execute query
         return self._execute(sql, query_params, fetch=True)
 
+    def open_rates(self, run_ids, owner_id):
+        """Aggregate only this page's verified sender's tracked runs in one query."""
+        sql = """
+            WITH attempts AS (
+                SELECT r.run_id, a.tracking_id,
+                       bool_or(v.event_type = 'email.delivery') AS delivered,
+                       bool_or(v.event_type = 'email.open') AS opened
+                FROM runs r
+                JOIN emails e USING (run_id)
+                JOIN email_send_attempts a USING (email_id)
+                JOIN email_tracking_events v USING (tracking_id)
+                WHERE r.sender_id = :owner_id AND r.track_opens
+                  AND r.run_id IN (SELECT json_array_elements_text(CAST(:ids AS json)))
+                  AND a.expires_at > now() AND a.state = 'ACCEPTED'
+                GROUP BY r.run_id, a.tracking_id
+            )
+            SELECT run_id, count(*) AS delivered_count,
+                   count(*) FILTER (WHERE opened) AS opened_count
+            FROM attempts WHERE delivered GROUP BY run_id
+        """
+        params = [
+            self._create_param("owner_id", owner_id),
+            self._create_param("ids", json.dumps(run_ids)),
+        ]
+        return {
+            row["run_id"]: row["opened_count"] / row["delivered_count"]
+            for row in self._execute(sql, params, fetch=True)
+        }
+
     def count_runs(self, params):
         """
         Count the number of email tasks that match the conditions

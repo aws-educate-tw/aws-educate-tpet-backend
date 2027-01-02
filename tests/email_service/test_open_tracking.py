@@ -34,7 +34,7 @@ def load_handler(monkeypatch):
     # Each Lambda packages separate copies of its local modules.
     names = {
         f.stem
-        for folder in ("list_emails", "email_tracking", "validate_input")
+        for folder in ("list_emails", "email_tracking", "validate_input", "list_runs")
         for f in (SOURCE / folder).glob("*.py")
     }
     original = {k: sys.modules[k] for k in names if k in sys.modules}
@@ -341,3 +341,40 @@ def test_filters_do_not_restrict_summary(history):
     response = handler.lambda_handler(event, Mock())
     assert json.loads(response["body"])["open_summary"]["delivered_count"] == 96
     repo.open_summary.assert_called_once_with("test")
+
+
+@pytest.mark.parametrize("identity", ["owner", None])
+def test_run_page_rates_use_verified_owner_and_one_query(load_handler, identity):
+    handler = load_handler("list_runs")
+    handler.ensure_db_ready = Mock()
+    handler.AuthService = Mock()
+    handler.AuthService.return_value.get_me.return_value = {"user_id": identity}
+    handler.RunRepository = Mock()
+    repo = handler.RunRepository.return_value
+    repo.list_runs.return_value = [
+        {"run_id": key, "sender_id": sender, "track_opens": key != "off"}
+        for key, sender in [
+            ("half", "owner"),
+            ("zero", "owner"),
+            ("empty", "owner"),
+            ("off", "owner"),
+            ("private", "other"),
+        ]
+    ]
+    repo.count_runs.return_value = 5
+    repo.open_rates.return_value = {"half": 0.5, "zero": 0}
+    response = handler.lambda_handler(
+        {
+            "headers": {"authorization": "Bearer test"},
+            "queryStringParameters": {"sender_id": "other"},
+        },
+        Mock(),
+    )
+    rows = json.loads(response["body"])["data"]
+    if identity:
+        repo.open_rates.assert_called_once_with(["half", "zero", "empty"], "owner")
+        assert [r["unique_open_rate"] for r in rows[:3]] == [0.5, 0, None]
+        rows = rows[3:]
+    else:
+        repo.open_rates.assert_not_called()
+    assert all("unique_open_rate" not in row for row in rows)

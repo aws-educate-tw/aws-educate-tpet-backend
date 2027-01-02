@@ -9,6 +9,8 @@ from run_repository import RunRepository
 from run_status_enum import RunStatus
 from run_type_enum import RunType
 
+from auth_service import AuthService
+
 # Removed unused time_util import
 
 # Configure logging
@@ -178,9 +180,6 @@ def lambda_handler(event: dict[str, any], context: object) -> dict[str, any]:
         if query_params_result.get("status"):
             filters["status"] = query_params_result["status"]
 
-        # Get access token from headers (user_id might be needed for filtering by sender_id if not passed directly)
-        # For now, assuming sender_id can be an optional filter from query params.
-        # If runs should always be scoped to the current user, this logic would need adjustment.
         authorization_header = event["headers"].get("authorization")
         if not authorization_header or not authorization_header.startswith("Bearer "):
             return {
@@ -189,11 +188,6 @@ def lambda_handler(event: dict[str, any], context: object) -> dict[str, any]:
                     {"message": "Missing or invalid Authorization header"}
                 ),
             }
-        # access_token = authorization_header.split(" ")[1]
-        # user_id = CurrentUserUtil().get_user_id_from_access_token(access_token)
-        # If filtering by current user is mandatory, add user_id to filters:
-        # filters["sender_id"] = user_id
-
         run_repo = RunRepository()
 
         # Prepare params for repository methods
@@ -218,6 +212,17 @@ def lambda_handler(event: dict[str, any], context: object) -> dict[str, any]:
 
         runs = run_repo.list_runs(repo_params)
         total_items = run_repo.count_runs(repo_params)
+
+        # A sender_id filter is not proof of identity. Keep other runs' metrics private.
+        tracked = [run for run in runs if run.get("track_opens")]
+        if tracked:
+            user = AuthService().get_me(authorization_header[7:])
+            owner_id = user.get("user_id")
+            owned = [r for r in tracked if owner_id and r.get("sender_id") == owner_id]
+            if owned:
+                rates = run_repo.open_rates([r["run_id"] for r in owned], owner_id)
+                for run in owned:
+                    run["unique_open_rate"] = rates.get(run["run_id"])
 
         logger.info(
             "Query successful. Fetched %d runs. Total items: %d", len(runs), total_items

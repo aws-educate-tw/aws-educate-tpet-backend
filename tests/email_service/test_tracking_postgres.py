@@ -68,8 +68,19 @@ def handler_queries(monkeypatch):
             else:
                 reserve = module.START_SEND_ATTEMPT
                 finished = module.FINISH_SEND_ATTEMPT
+        monkeypatch.syspath_prepend(str(SERVICE / "list_runs"))
+        sys.modules.pop("run_repository", None)
+        runs = importlib.import_module("run_repository").RunRepository()
+        runs._execute = Mock(return_value=[])
+        runs.open_rates([RUN], "owner")
+        page = (
+            runs._execute.call_args.args[0]
+            .replace(":owner_id", "'owner'")
+            .replace(":ids", f"'{json.dumps([RUN])}'")
+        )
         consumer = runpy.run_path(str(SERVICE / "email_tracking/lambda_function.py"))
         return (
+            page,
             summary,
             history,
             reserve,
@@ -80,7 +91,9 @@ def handler_queries(monkeypatch):
 
 
 def test_tracking_lifecycle(monkeypatch, tmp_path):
-    summary, history, reserve, finished, record, expire = handler_queries(monkeypatch)
+    page, summary, history, reserve, finished, record, expire = handler_queries(
+        monkeypatch
+    )
     events = [(i, "delivery" if i <= 96 else "bounce", 0) for i in range(1, 101)]
     events.extend((i, "open", 1) for i in range(1, 49))
     events.extend((i, "open", 2) for i in range(1, 25))
@@ -122,6 +135,11 @@ def test_tracking_lifecycle(monkeypatch, tmp_path):
     sql.extend([inputs[100], summary])
     sql.extend(reversed(inputs + inputs[-10:]))
     sql.append(summary)
+    sql.append(f"""
+        SELECT count(*) FROM ({page}) p;
+        UPDATE runs SET sender_id='owner';
+        SELECT row_to_json(p) FROM ({page}) p;
+    """)
     sql.append(finish(2))
     sql.extend(
         [
@@ -228,7 +246,9 @@ def test_tracking_lifecycle(monkeypatch, tmp_path):
     assert third["first_opened_at"] == "2027-01-01T12:01:00+00:00"
     assert third["last_opened_at"] == "2027-01-01T12:03:00+00:00"
     assert third["open_count"] == 3
-    output = output[2:-2]
+    assert output[2] == 0
+    assert output[3] == {"run_id": RUN, **output[1]}
+    output = output[4:-2]
     run, rows, *metrics, ended, expired, remaining = output[:-3]
     assert sum(row[0]["open_count"] for row in rows) == 72
     assert output[-3:] == [1, 0, ["FAILED", 0, 1, "FAILED", "FAILED", None]]
